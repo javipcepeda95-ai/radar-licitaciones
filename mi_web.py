@@ -7,6 +7,7 @@ import re
 import tempfile
 import time
 import unicodedata
+import uuid
 import xml.etree.ElementTree as ET
 import zipfile
 from datetime import datetime
@@ -140,9 +141,111 @@ st.markdown(
             border-radius: 8px !important;
             background-color: white !important;
         }
+
+        /* --- BIBLIOTECA DE INFORMES (ESTÉTICA NOTEBOOKLM) --- */
+        div[data-testid="stVerticalBlockBorderWrapper"] {
+            background-color: #F6F7F9 !important;
+            border: 1px solid #E7EBF0 !important;
+            border-radius: 18px !important;
+            padding: 14px 16px 12px 16px !important;
+            transition: transform 0.16s ease, box-shadow 0.16s ease, border-color 0.16s ease !important;
+            margin-bottom: 10px !important;
+        }
+        div[data-testid="stVerticalBlockBorderWrapper"]:hover {
+            transform: translateY(-2px);
+            box-shadow: 0 8px 20px rgba(0, 44, 95, 0.08) !important;
+            border-color: #CFD8E6 !important;
+            background-color: #F2F5F9 !important;
+        }
+        div[data-testid="stVerticalBlockBorderWrapper"] button[kind="secondary"] {
+            background-color: rgba(255, 255, 255, 0.92) !important;
+            border: 1px solid #DFE5EE !important;
+            color: #2B3340 !important;
+            border-radius: 10px !important;
+            font-size: 0.85rem !important;
+            font-weight: 600 !important;
+            padding: 0.3rem 0.65rem !important;
+            min-height: 34px !important;
+        }
+        div[data-testid="stVerticalBlockBorderWrapper"] button[kind="secondary"]:hover {
+            border-color: var(--anerpro-blue) !important;
+            color: var(--anerpro-blue) !important;
+            background-color: #FFFFFF !important;
+        }
+        .nlm-card-head {
+            display: flex;
+            align-items: center;
+            gap: 10px;
+            min-height: 40px;
+        }
+        .nlm-icon {
+            font-size: 1.95rem;
+            line-height: 1;
+        }
+        .nlm-score-badge {
+            font-size: 0.76rem;
+            font-weight: 700;
+            padding: 3px 9px;
+            border-radius: 999px;
+            letter-spacing: 0.01em;
+            white-space: nowrap;
+        }
+        .nlm-card-body {
+            min-height: 82px;
+            display: flex;
+            flex-direction: column;
+            justify-content: flex-end;
+            margin: 8px 0 12px 0;
+        }
+        .nlm-card-title {
+            font-size: 1.02rem;
+            font-weight: 650;
+            color: #1F242D;
+            line-height: 1.32;
+            margin-bottom: 6px;
+            display: -webkit-box;
+            -webkit-line-clamp: 2;
+            -webkit-box-orient: vertical;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            min-height: 2.64em;
+        }
+        .nlm-card-meta {
+            font-size: 0.81rem;
+            color: #6B7280;
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+        }
+        .nlm-section-label {
+            font-size: 1.25rem;
+            font-weight: 600;
+            color: #1F242D;
+            margin: 8px 0 14px 0;
+        }
     </style>
     """,
     unsafe_allow_html=True,
+)
+
+# ==============================================================================
+# --- 3. CONSTANTES Y CONFIGURACIÓN GLOBAL ---
+# ==============================================================================
+URL_FEED_BASE = (
+    "https://contrataciondelestado.es/sindicacion/sindicacion_643/"
+    "licitacionesPerfilesContratanteCompleto3.atom"
+)
+URL_FEED_AGREGADAS = (
+    "https://contrataciondelestado.es/sindicacion/sindicacion_1044/"
+    "PlataformasAgregadasSinMenores.atom"
+)
+ARCHIVO_HISTORIAL = "historial_licitaciones.json"
+ARCHIVO_INFORMES = "historial_informes.json"
+CARPETA_INFORMES_PDF = "informes_guardados"
+ARCHIVO_CONFIG = "config_busqueda.json"
+MESES_CORTO_ES = (
+    "ene", "feb", "mar", "abr", "may", "jun",
+    "jul", "ago", "sept", "oct", "nov", "dic",
 )
 
 # ==============================================================================
@@ -299,6 +402,13 @@ def mostrar_cabecera(titulo, tipo_icono="radar"):
             <polyline points="14 2 14 8 20 8" stroke="#FF4B4B" stroke-width="2"></polyline>
             <line x1="16" y1="13" x2="8" y2="13" stroke="#FF4B4B" stroke-width="2.5"></line>
             <line x1="16" y1="17" x2="8" y2="17" stroke="#FF4B4B" stroke-width="2.5"></line>
+        </svg>"""
+    elif tipo_icono == "biblioteca":
+        svg_code = """<svg width="42" height="42" viewBox="0 0 24 24" fill="none" stroke="#31333F" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="3" y="3" width="7" height="7" rx="1.8"></rect>
+            <rect x="14" y="3" width="7" height="7" rx="1.8" stroke="#FF4B4B"></rect>
+            <rect x="3" y="14" width="7" height="7" rx="1.8" stroke="#FF4B4B"></rect>
+            <rect x="14" y="14" width="7" height="7" rx="1.8"></rect>
         </svg>"""
     else:
         svg_code = """<svg width="42" height="42" viewBox="0 0 24 24" fill="none" stroke="#31333F" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
@@ -672,160 +782,160 @@ def guardar_historial(lista_ofertas):
         json.dump(lista_ofertas, f, indent=4, ensure_ascii=False)
 
 
-def extraer_metadatos_xml_feed(contenido_bytes):
+def cargar_biblioteca_informes():
+    """Carga el histórico de informes de viabilidad guardados en disco."""
+    if os.path.exists(ARCHIVO_INFORMES):
+        try:
+            with open(ARCHIVO_INFORMES, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                return data if isinstance(data, list) else []
+        except Exception:
+            return []
+    return []
+
+
+def guardar_biblioteca_informes(lista_informes):
+    """Persiste el índice JSON de informes de viabilidad en disco."""
+    with open(ARCHIVO_INFORMES, "w", encoding="utf-8") as f:
+        json.dump(lista_informes, f, indent=4, ensure_ascii=False)
+
+
+def guardar_informe_en_biblioteca(resultado, metadata=None):
     """
-    Lee directamente el XML CODICE de PLACE (sindicacion_643 y sindicacion_1044) para extraer:
-    - Estado oficial (ContractFolderStatusCode: PUB, EV, ADJ, RES, ANUL, PRE).
-    - Fecha límite real de presentación de ofertas (TenderSubmissionDeadlinePeriod/EndDate).
-    - Importe oficial sin IVA / valor estimado (BudgetAmount).
-    - Órgano de contratación, entidad matriz, URL de perfil y código territorial NUTS.
-    - Enlaces directos a pliegos y documentos adjuntos (PCAP, PPT, Anexos).
+    Registra automáticamente un informe recién generado en la Biblioteca de Informes
+    (guardando sus datos estructurados en JSON y su PDF en disco).
     """
-    meta_por_clave = {}
+    meta = metadata or {}
+    datos = resultado.get("datos") or {}
+    docs_usados = resultado.get("documentos_usados") or []
+    informe_id = f"inf_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
+
+    os.makedirs(CARPETA_INFORMES_PDF, exist_ok=True)
+    ruta_pdf = os.path.join(CARPETA_INFORMES_PDF, f"{informe_id}.pdf")
     try:
-        root = ET.fromstring(contenido_bytes)
+        with open(ruta_pdf, "wb") as f_pdf:
+            f_pdf.write(resultado["pdf_bytes"])
     except Exception:
-        return meta_por_clave
+        ruta_pdf = ""
 
-    for elem in root:
-        if not elem.tag.endswith("entry"):
-            continue
+    registro = {
+        "id": informe_id,
+        "fecha_iso": datetime.now().isoformat(timespec="seconds"),
+        "titulo": datos.get("titulo_oferta") or meta.get("titulo") or "Informe de Viabilidad",
+        "organismo": meta.get("organismo") or "",
+        "origen": meta.get("origen") or "Carga manual",
+        "importe": meta.get("importe") or "",
+        "enlace_oficial": meta.get("enlace_oficial") or "",
+        "puntuacion": datos.get("valoracion_puntuacion") or "",
+        "documentos_usados": docs_usados,
+        "num_fuentes": len(docs_usados),
+        "nombre_pdf": resultado.get("nombre_pdf") or f"{informe_id}.pdf",
+        "ruta_pdf": ruta_pdf,
+        "datos": datos,
+    }
 
-        entry_id = None
-        entry_link = None
-        estado_codigo = None
-        fecha_plazo = None
-        importe_sin_iva = None
-        importe_estimado = None
-        importe_total = None
-        organismo_xml = None
-        entidad_padre_xml = None
-        perfil_uri = None
-        subentidad_codigo = None
-        subentidad_nombre = None
-        documentos_xml = []
-        urls_docs_vistas = set()
+    biblioteca = cargar_biblioteca_informes()
+    biblioteca.insert(0, registro)
+    guardar_biblioteca_informes(biblioteca)
+    return registro
 
-        for child in elem:
-            tag = child.tag
-            if tag.endswith("}id") or tag == "id":
-                entry_id = (child.text or "").strip()
-            elif tag.endswith("}link") or tag == "link":
-                href = (child.attrib.get("href") or "").strip()
-                rel = child.attrib.get("rel", "alternate")
-                if href and (not entry_link or rel == "alternate"):
-                    entry_link = href
 
-        for sub in elem.iter():
-            tag = sub.tag
-            if not estado_codigo and tag.endswith("ContractFolderStatusCode") and sub.text:
-                estado_codigo = sub.text.strip().upper()
-            elif not fecha_plazo and tag.endswith("TenderSubmissionDeadlinePeriod"):
-                for d in sub.iter():
-                    if d.tag.endswith("EndDate") and d.text:
-                        fecha_plazo = d.text.strip()[:10]
-                        break
-            elif tag.endswith("BudgetAmount"):
-                for b in sub:
-                    if not b.text:
-                        continue
-                    if b.tag.endswith("TaxExclusiveAmount") and importe_sin_iva is None:
-                        importe_sin_iva = parsear_numero_espanol(b.text)
-                    elif b.tag.endswith("EstimatedOverallContractAmount") and importe_estimado is None:
-                        importe_estimado = parsear_numero_espanol(b.text)
-                    elif b.tag.endswith("TotalAmount") and importe_total is None:
-                        importe_total = parsear_numero_espanol(b.text)
-            elif tag.endswith("LocatedContractingParty"):
-                for c in sub:
-                    if c.tag.endswith("BuyerProfileURIID") and c.text and not perfil_uri:
-                        perfil_uri = c.text.strip()
-                    elif c.tag.endswith("Party") and not organismo_xml:
-                        for p in c.iter():
-                            if p.tag.endswith("Name") and p.text:
-                                organismo_xml = p.text.strip()
-                                break
-                    elif c.tag.endswith("ParentLocatedParty") and not entidad_padre_xml:
-                        for p in c.iter():
-                            if p.tag.endswith("Name") and p.text:
-                                entidad_padre_xml = p.text.strip()
-                                break
-            elif not subentidad_codigo and tag.endswith("CountrySubentityCode") and sub.text:
-                subentidad_codigo = sub.text.strip().upper()
-            elif not subentidad_nombre and tag.endswith("CountrySubentity") and sub.text:
-                subentidad_nombre = sub.text.strip()
-            elif tag.endswith(
-                (
-                    "LegalDocumentReference",
-                    "TechnicalDocumentReference",
-                    "AdditionalDocumentReference",
-                    "GeneralDocumentDocumentReference",
-                )
-            ):
-                doc_id = ""
-                doc_filename = ""
-                doc_uri = ""
-                doc_mime = ""
-                for d in sub.iter():
-                    dtag = d.tag
-                    if not d.text or not d.text.strip():
-                        continue
-                    txt_val = d.text.strip()
-                    if dtag.endswith("}ID") or dtag == "ID":
-                        if not doc_id:
-                            doc_id = txt_val
-                    elif dtag.endswith("FileName") and not doc_filename:
-                        doc_filename = txt_val
-                    elif dtag.endswith("URI") and not doc_uri:
-                        doc_uri = txt_val
-                    elif dtag.endswith("MimeCode") and not doc_mime:
-                        doc_mime = txt_val.lower()
+def eliminar_informe_de_biblioteca(informe_id):
+    """Elimina un informe del índice JSON y borra su PDF asociado en disco si existe."""
+    biblioteca = cargar_biblioteca_informes()
+    nueva_lista = []
+    for item in biblioteca:
+        if item.get("id") == informe_id:
+            ruta = item.get("ruta_pdf")
+            if ruta and os.path.exists(ruta):
+                try:
+                    os.remove(ruta)
+                except Exception:
+                    pass
+        else:
+            nueva_lista.append(item)
+    guardar_biblioteca_informes(nueva_lista)
 
-                if doc_uri and doc_uri.startswith(("http://", "https://")) and doc_uri not in urls_docs_vistas:
-                    # Omitir metadatos XML puros que no son pliegos legibles
-                    if "xml" in doc_mime or doc_uri.lower().endswith((".xml", ".xsd", ".xsl")):
-                        continue
-                    urls_docs_vistas.add(doc_uri)
-                    nombre_doc = doc_filename or doc_id or "Documento"
-                    tipo_doc = clasificar_tipo_documento(tag, nombre_doc)
-                    documentos_xml.append(
-                        {
-                            "tipo": tipo_doc,
-                            "nombre": nombre_doc,
-                            "url": doc_uri,
-                            "mime": doc_mime,
-                        }
-                    )
 
-        importe_xml = (
-            importe_sin_iva
-            if (importe_sin_iva is not None and importe_sin_iva > 0)
-            else (
-                importe_estimado
-                if (importe_estimado is not None and importe_estimado > 0)
-                else (importe_total if (importe_total is not None and importe_total > 0) else None)
-            )
-        )
+def obtener_pdf_informe(registro):
+    """
+    Devuelve los bytes del PDF de un informe guardado.
+    Si el archivo físico no existiese, lo recompila automáticamente desde los datos JSON.
+    """
+    ruta = registro.get("ruta_pdf") or ""
+    if ruta and os.path.exists(ruta):
+        try:
+            with open(ruta, "rb") as f:
+                return f.read()
+        except Exception:
+            pass
 
-        # Priorizar PCAP y PPT al principio de la lista de documentos
-        orden_tipos = {"PCAP": 0, "PPT": 1, "Anexo / Adicional": 2, "Documento": 3}
-        documentos_xml.sort(key=lambda x: orden_tipos.get(x["tipo"], 9))
+    datos = registro.get("datos") or {}
+    pdf_bytes = construir_pdf_informe(datos)
+    if ruta:
+        try:
+            os.makedirs(os.path.dirname(ruta) or CARPETA_INFORMES_PDF, exist_ok=True)
+            with open(ruta, "wb") as f:
+                f.write(pdf_bytes)
+        except Exception:
+            pass
+    return pdf_bytes
 
-        info = {
-            "estado_codigo": estado_codigo,
-            "fecha_plazo": fecha_plazo,
-            "importe_xml": importe_xml,
-            "organismo_xml": organismo_xml,
-            "entidad_padre_xml": entidad_padre_xml,
-            "perfil_uri": perfil_uri,
-            "subentidad_codigo": subentidad_codigo,
-            "subentidad_nombre": subentidad_nombre,
-            "documentos": documentos_xml,
-        }
-        if entry_link:
-            meta_por_clave[entry_link] = info
-        if entry_id:
-            meta_por_clave[entry_id] = info
 
+def formatear_fecha_corta_es(fecha_iso):
+    """Convierte una fecha ISO en formato compacto tipo NotebookLM (ej. '21 dic 2026')."""
+    try:
+        dt = datetime.fromisoformat(str(fecha_iso))
+        return f"{dt.day} {MESES_CORTO_ES[dt.month - 1]} {dt.year}"
+    except Exception:
+        return "Fecha desconocida"
+
+
+def extraer_nota_numerica(puntuacion_str):
+    """Extrae la calificación numérica sobre 10 (float) desde cadenas como '8/10' o '7,5 / 10'."""
+    if not puntuacion_str:
+        return None
+    m = re.search(r"(\d+(?:[.,]\d+)?)", str(puntuacion_str))
+    if not m:
+        return None
+    try:
+        return float(m.group(1).replace(",", "."))
+    except ValueError:
+        return None
+
+
+def obtener_icono_y_badge_informe(registro):
+    """Asigna un icono temático estilo NotebookLM y los colores de la insignia de puntuación."""
+    texto = normalizar(
+        f"{registro.get('titulo', '')} {registro.get('organismo', '')} "
+        f"{(registro.get('datos') or {}).get('valoracion_texto', '')}"
+    )
+    if any(k in texto for k in ("edar", "etap", "agua", "hidrograf", "desal", "canal de isabel", "aqualia", "saneamiento")):
+        icono = "💧"
+    elif any(k in texto for k in ("biogas", "biometano", "biomasa", "renovable", "bioetanol")):
+        icono = "🌱"
+    elif any(k in texto for k in ("nuclear", "radiolog")):
+        icono = "☢️"
+    elif any(k in texto for k in ("naval", "puerto", "maritim", "buque", "astillero")):
+        icono = "⚓"
+    elif any(k in texto for k in ("energia", "electric", "autoconsumo", "fotovolta", "minicentral", "hidraulic", "cae", "eficiencia", "mt/bt")):
+        icono = "⚡"
+    elif any(k in texto for k in ("scada", "plc", "automatiz", "telecontrol", "digitaliz", "industria 4.0", "gemelo")):
+        icono = "🏭"
+    elif any(k in texto for k in ("obra", "epc", "construc", "remodelac", "montaje", "instalacion")):
+        icono = "🏗️"
+    else:
+        icono = "📄"
+
+    nota = extraer_nota_numerica(registro.get("puntuacion", ""))
+    if nota is None:
+        return icono, None, "#EDF1F7", "#4B5563"
+    etiqueta_nota = f"{nota:g}/10"
+    if nota >= 7.5:
+        return icono, etiqueta_nota, "#E6F4EA", "#137333"
+    if nota >= 5.0:
+        return icono, etiqueta_nota, "#FEF7E0", "#B06000"
+    return icono, etiqueta_nota, "#FCE8E6", "#C5221F"
     return meta_por_clave
 
 
@@ -1180,11 +1290,11 @@ def descargar_documentos_licitacion(docs_seleccionados, referer_url=None):
 
     return pdfs_descargados, avisos
 
-
-def ejecutar_analisis_ia(archivos_pdf, contexto_licitacion=""):
+def ejecutar_analisis_ia(archivos_pdf, contexto_licitacion="", metadata_extra=None):
     """
     Sube una lista de PDFs [(nombre_archivo, bytes_pdf), ...] a Gemini 2.5 Flash,
-    genera el Informe de Viabilidad estructurado y compila el PDF corporativo.
+    genera el Informe de Viabilidad estructurado, compila el PDF corporativo
+    y lo archiva automáticamente en la Biblioteca de Informes.
     Limpia siempre los archivos locales temporales y remotos de Google.
     """
     api_key = obtener_secreto("GEMINI_API_KEY")
@@ -1252,12 +1362,15 @@ def ejecutar_analisis_ia(archivos_pdf, contexto_licitacion=""):
             slug = sanitizar_nombre_archivo(datos.get("titulo_oferta", ""))
             nombre_pdf = f"Informe_Viabilidad_{datetime.now().strftime('%Y%m%d')}_{slug}.pdf"
 
-            return {
+            resultado = {
                 "datos": datos,
                 "pdf_bytes": pdf_bytes,
                 "nombre_pdf": nombre_pdf,
                 "documentos_usados": [n for n, _ in archivos_pdf],
             }
+            registro_bib = guardar_informe_en_biblioteca(resultado, metadata=metadata_extra)
+            resultado["informe_id"] = registro_bib["id"]
+            return resultado
     finally:
         aviso_estado.empty()
         for doc in docs_ia:
@@ -1471,9 +1584,21 @@ def renderizar_panel_analisis_rapido(ofertas_lista, key_prefix):
                 )
                 with st.spinner("🧠 Analizando pliegos y redactando Informe de Viabilidad con Gemini 2.5 Flash..."):
                     try:
-                        resultado = ejecutar_analisis_ia(archivos_para_ia, contexto_licitacion=contexto_exp)
+                        meta_exp = {
+                            "titulo": oferta.get("Título", ""),
+                            "organismo": oferta.get("Organismo", ""),
+                            "origen": oferta.get("Origen", ""),
+                            "importe": oferta.get("Importe", ""),
+                            "enlace_oficial": enlace,
+                        }
+                        resultado = ejecutar_analisis_ia(
+                            archivos_para_ia,
+                            contexto_licitacion=contexto_exp,
+                            metadata_extra=meta_exp,
+                        )
                         st.session_state["ultimo_informe"] = resultado
                         st.session_state[f"ultimo_informe_{key_prefix}"] = resultado
+                        st.toast("📚 Informe archivado en tu Biblioteca de Informes.")
                     except Exception as e:
                         error_str = str(e)
                         if "503" in error_str or "UNAVAILABLE" in error_str:
@@ -1871,7 +1996,7 @@ if check_password():
         with st.expander("Menu", expanded=True):
             opcion = st.radio(
                 "Navegación",
-                ["🔍 Búsqueda Licitaciones", "📁 Archivo e Informes", "📄 Generación Informes"],
+                ["🔍 Búsqueda Licitaciones", "📁 Archivo Licitaciones", "📚 Biblioteca de Informes"],
                 label_visibility="collapsed",
             )
 
@@ -2351,62 +2476,301 @@ if check_password():
     # ==========================================================================
     # --- VISTA 3: GENERACIÓN INFORMES ---
     # ==========================================================================
-    elif "Generación" in opcion:
-        mostrar_cabecera("Generación de Informes", "documento")
-        st.write(
-            "Carga manualmente los pliegos PDF (PCAP, PPT, Cuadro de Características) "
-            "o revisa el último informe generado automáticamente desde el Buscador o el Archivo."
-        )
+    # --- VISTA 3: BIBLIOTECA DE INFORMES (ESTÉTICA NOTEBOOKLM) ---
+    # ==========================================================================
+    elif "Biblioteca" in opcion:
+        mostrar_cabecera("Biblioteca de Informes", "biblioteca")
+        biblioteca = cargar_biblioteca_informes()
+        informe_abierto_id = st.session_state.get("informe_abierto_id")
 
-        if "uploader_key" not in st.session_state:
-            st.session_state["uploader_key"] = 1
-
-        archivos = st.file_uploader(
-            "Subir pliegos",
-            type="pdf",
-            accept_multiple_files=True,
-            key=f"pdf_uploader_{st.session_state['uploader_key']}",
-        )
-
-        col_btn1, col_btn2, _ = st.columns([1.5, 1.5, 6], gap="small")
-        with col_btn1:
-            btn_analizar = st.button("Generar Análisis", type="primary", width="stretch")
-        with col_btn2:
-            if st.button("Eliminar Adjuntos", width="stretch"):
-                st.session_state["uploader_key"] += 1
-                st.session_state.pop("ultimo_informe", None)
+        # --- MODO LECTURA DE UN INFORME SELECCIONADO ---
+        if informe_abierto_id:
+            registro_sel = next((x for x in biblioteca if x.get("id") == informe_abierto_id), None)
+            if not registro_sel:
+                st.session_state.pop("informe_abierto_id", None)
                 st.rerun()
-
-        if btn_analizar:
-            if not archivos:
-                st.warning("⚠️ Sube al menos un pliego en formato PDF antes de generar el análisis.")
             else:
-                with st.spinner("🧠 Analizando documentos con Gemini 2.5 Flash..."):
-                    try:
-                        lista_manual = [(f.name, f.getvalue()) for f in archivos]
-                        st.session_state["ultimo_informe"] = ejecutar_analisis_ia(lista_manual)
-                    except Exception as e:
-                        error_str = str(e)
-                        if "503" in error_str or "UNAVAILABLE" in error_str:
-                            st.error(
-                                "❌ **Google Gemini Caído**: Los servidores están sufriendo una "
-                                "caída temporal. Inténtalo de nuevo en unos minutos."
-                            )
-                        elif "429" in error_str or "RESOURCE_EXHAUSTED" in error_str:
-                            st.error(
-                                "❌ **Límite alcanzado**: Has agotado tu cuota de Gemini. "
-                                "Revisa Google AI Studio."
-                            )
-                        else:
-                            st.error(f"❌ Error interno al analizar el documento: {e}")
+                try:
+                    pdf_sel = obtener_pdf_informe(registro_sel)
+                except Exception as ex:
+                    pdf_sel = None
+                    st.error(f"❌ No se pudo generar el PDF de este informe: {ex}")
 
-        # Mostrar el último informe generado aunque Streamlit recargue al descargar el PDF
-        if "ultimo_informe" in st.session_state:
-            info = st.session_state["ultimo_informe"]
-            renderizar_informe_pantalla(
-                info["datos"],
-                info["pdf_bytes"],
-                info["nombre_pdf"],
-                key_suffix="manual",
-                documentos_usados=info.get("documentos_usados"),
+                nav1, nav2, nav3, nav4 = st.columns([1.6, 1.8, 1.5, 1.1])
+                with nav1:
+                    if st.button("← Volver a la biblioteca", width="stretch"):
+                        st.session_state.pop("informe_abierto_id", None)
+                        st.session_state.pop("confirmar_borrar_informe", None)
+                        st.rerun()
+                with nav2:
+                    if pdf_sel:
+                        st.download_button(
+                            "📥 Descargar PDF",
+                            data=pdf_sel,
+                            file_name=registro_sel.get("nombre_pdf", "Informe_Viabilidad.pdf"),
+                            mime="application/pdf",
+                            type="primary",
+                            key=f"dl_top_{informe_abierto_id}",
+                            width="stretch",
+                        )
+                with nav3:
+                    if registro_sel.get("enlace_oficial"):
+                        st.link_button(
+                            "🔗 Ficha oficial",
+                            registro_sel["enlace_oficial"],
+                            width="stretch",
+                        )
+                with nav4:
+                    if st.session_state.get("confirmar_borrar_informe") != informe_abierto_id:
+                        if st.button("🗑️ Eliminar", width="stretch"):
+                            st.session_state["confirmar_borrar_informe"] = informe_abierto_id
+                            st.rerun()
+                    else:
+                        if st.button("⚠️ Confirmar", type="primary", width="stretch"):
+                            eliminar_informe_de_biblioteca(informe_abierto_id)
+                            st.session_state.pop("informe_abierto_id", None)
+                            st.session_state.pop("confirmar_borrar_informe", None)
+                            st.rerun()
+
+                # Meta-resumen del informe abierto
+                partes_meta = [f"📅 {formatear_fecha_corta_es(registro_sel.get('fecha_iso'))}"]
+                if registro_sel.get("origen"):
+                    partes_meta.append(f"🏛️ {registro_sel['origen']}")
+                if registro_sel.get("organismo"):
+                    partes_meta.append(registro_sel["organismo"])
+                if registro_sel.get("importe"):
+                    partes_meta.append(f"💶 {registro_sel['importe']}")
+                st.caption(" · ".join(partes_meta))
+
+                if pdf_sel:
+                    renderizar_informe_pantalla(
+                        registro_sel.get("datos", {}),
+                        pdf_sel,
+                        registro_sel.get("nombre_pdf", "Informe_Viabilidad.pdf"),
+                        key_suffix=f"bib_view_{informe_abierto_id}",
+                        documentos_usados=registro_sel.get("documentos_usados"),
+                    )
+
+        # --- MODO CUADRÍCULA (ESTÉTICA NOTEBOOKLM) ---
+        else:
+            # Barra superior: buscador, orden y botón para crear informe desde PDFs locales
+            tb1, tb2, tb3 = st.columns([2.8, 1.4, 1.5])
+            with tb1:
+                filtro_bib = st.text_input(
+                    "Buscar informe",
+                    placeholder="🔍 Buscar por proyecto, organismo, origen o palabras clave...",
+                    label_visibility="collapsed",
+                )
+            with tb2:
+                orden_bib = st.selectbox(
+                    "Ordenar por",
+                    ["Más recientes", "Mejor puntuación", "Título (A-Z)"],
+                    label_visibility="collapsed",
+                )
+            with tb3:
+                mostrar_creador = st.session_state.get("mostrar_creador_manual", False)
+                texto_btn_crear = "✖️ Cerrar carga manual" if mostrar_creador else "➕ Nuevo informe manual"
+                if st.button(texto_btn_crear, type="primary" if not mostrar_creador else "secondary", width="stretch"):
+                    st.session_state["mostrar_creador_manual"] = not mostrar_creador
+                    st.rerun()
+
+            # Panel desplegable para generar un informe manual subiendo PDFs locales
+            if st.session_state.get("mostrar_creador_manual", False):
+                with st.container(border=True):
+                    st.markdown(
+                        "<h4 style='color: var(--anerpro-blue); margin-top: 0;'>"
+                        "📄 Nuevo Informe de Viabilidad (Carga Manual de Pliegos)</h4>",
+                        unsafe_allow_html=True,
+                    )
+                    st.caption(
+                        "Sube los pliegos PDF (PCAP, PPT, Cuadro de Características). "
+                        "El informe se guardará automáticamente en tu biblioteca."
+                    )
+                    if "uploader_key" not in st.session_state:
+                        st.session_state["uploader_key"] = 1
+
+                    archivos_manual = st.file_uploader(
+                        "Subir pliegos PDF",
+                        type="pdf",
+                        accept_multiple_files=True,
+                        key=f"pdf_uploader_{st.session_state['uploader_key']}",
+                    )
+                    cm1, cm2, _ = st.columns([1.6, 1.4, 4.0])
+                    with cm1:
+                        btn_analizar_manual = st.button(
+                            "🧠 Generar y Guardar",
+                            type="primary",
+                            width="stretch",
+                        )
+                    with cm2:
+                        if st.button("Limpiar adjuntos", width="stretch"):
+                            st.session_state["uploader_key"] += 1
+                            st.rerun()
+
+                    if btn_analizar_manual:
+                        if not archivos_manual:
+                            st.warning("⚠️ Sube al menos un archivo PDF antes de generar el informe.")
+                        else:
+                            with st.spinner("🧠 Analizando pliegos con Gemini 2.5 Flash..."):
+                                try:
+                                    lista_manual = [(f.name, f.getvalue()) for f in archivos_manual]
+                                    res_manual = ejecutar_analisis_ia(
+                                        lista_manual,
+                                        metadata_extra={"origen": "Carga manual"},
+                                    )
+                                    st.session_state["ultimo_informe"] = res_manual
+                                    st.session_state["mostrar_creador_manual"] = False
+                                    st.session_state["informe_abierto_id"] = res_manual["informe_id"]
+                                    st.rerun()
+                                except Exception as e:
+                                    error_str = str(e)
+                                    if "503" in error_str or "UNAVAILABLE" in error_str:
+                                        st.error(
+                                            "❌ **Google Gemini Caído**: Los servidores están sufriendo una "
+                                            "caída temporal. Inténtalo de nuevo en unos minutos."
+                                        )
+                                    elif "429" in error_str or "RESOURCE_EXHAUSTED" in error_str:
+                                        st.error(
+                                            "❌ **Límite alcanzado**: Has agotado tu cuota de Gemini. "
+                                            "Revisa Google AI Studio."
+                                        )
+                                    else:
+                                        st.error(f"❌ Error interno al analizar el documento: {e}")
+
+            # Filtrado y ordenación de la biblioteca
+            informes_filtrados = list(biblioteca)
+            if filtro_bib:
+                q = normalizar(filtro_bib)
+                informes_filtrados = [
+                    inf
+                    for inf in informes_filtrados
+                    if q
+                    in normalizar(
+                        f"{inf.get('titulo', '')} {inf.get('organismo', '')} "
+                        f"{inf.get('origen', '')} {' '.join(inf.get('documentos_usados', []))}"
+                    )
+                ]
+
+            if orden_bib == "Mejor puntuación":
+                informes_filtrados.sort(
+                    key=lambda x: (
+                        extraer_nota_numerica(x.get("puntuacion", "")) or -1.0,
+                        x.get("fecha_iso", ""),
+                    ),
+                    reverse=True,
+                )
+            elif orden_bib == "Título (A-Z)":
+                informes_filtrados.sort(key=lambda x: normalizar(x.get("titulo", "")))
+            else:
+                informes_filtrados.sort(key=lambda x: x.get("fecha_iso", ""), reverse=True)
+
+            st.markdown(
+                f"<div class='nlm-section-label'>Mis informes ({len(informes_filtrados)})</div>",
+                unsafe_allow_html=True,
             )
+
+            if not informes_filtrados:
+                if biblioteca:
+                    st.info("No hay informes que coincidan con tu búsqueda.")
+                else:
+                    st.info(
+                        "Tu biblioteca está vacía todavía. Genera cualquier análisis desde "
+                        "**🔍 Búsqueda Licitaciones**, **📁 Archivo Licitaciones** o pulsa "
+                        "**➕ Nuevo informe manual** arriba: todos se archivarán aquí automáticamente."
+                    )
+            else:
+                num_cols = 3
+                for fila_inicio in range(0, len(informes_filtrados), num_cols):
+                    cols = st.columns(num_cols, gap="medium")
+                    lote = informes_filtrados[fila_inicio : fila_inicio + num_cols]
+
+                    for col, inf in zip(cols, lote):
+                        inf_id = inf.get("id", f"idx_{fila_inicio}")
+                        icono, badge_nota, bg_badge, fg_badge = obtener_icono_y_badge_informe(inf)
+                        fecha_corta = formatear_fecha_corta_es(inf.get("fecha_iso"))
+                        n_fuentes = int(inf.get("num_fuentes") or len(inf.get("documentos_usados") or []))
+                        txt_fuentes = f"{n_fuentes} fuente" if n_fuentes == 1 else f"{n_fuentes} fuentes"
+                        origen_txt = inf.get("origen", "")
+                        meta_linea = f"{fecha_corta} · {txt_fuentes}"
+                        if origen_txt and origen_txt != "Carga manual":
+                            meta_linea += f" · {origen_txt}"
+
+                        badge_html = (
+                            f"<span class='nlm-score-badge' style='background:{bg_badge}; color:{fg_badge};'>"
+                            f"{html.escape(badge_nota)}</span>"
+                            if badge_nota
+                            else ""
+                        )
+
+                        try:
+                            pdf_tarjeta = obtener_pdf_informe(inf)
+                        except Exception:
+                            pdf_tarjeta = None
+
+                        with col:
+                            with st.container(border=True):
+                                c_head, c_menu = st.columns([4.5, 1.1])
+                                with c_head:
+                                    st.markdown(
+                                        f"<div class='nlm-card-head'>"
+                                        f"<span class='nlm-icon'>{icono}</span>"
+                                        f"{badge_html}"
+                                        f"</div>",
+                                        unsafe_allow_html=True,
+                                    )
+                                with c_menu:
+                                    with st.popover("⋮"):
+                                        st.caption(inf.get("organismo") or inf.get("origen") or "Informe de Viabilidad")
+                                        if inf.get("importe"):
+                                            st.markdown(f"**Importe:** {inf['importe']}")
+                                        if pdf_tarjeta:
+                                            st.download_button(
+                                                "📥 Descargar PDF",
+                                                data=pdf_tarjeta,
+                                                file_name=inf.get("nombre_pdf", "Informe_Viabilidad.pdf"),
+                                                mime="application/pdf",
+                                                key=f"pop_dl_{inf_id}",
+                                                width="stretch",
+                                            )
+                                        if inf.get("enlace_oficial"):
+                                            st.link_button(
+                                                "🔗 Abrir ficha oficial",
+                                                inf["enlace_oficial"],
+                                                width="stretch",
+                                            )
+                                        if st.button(
+                                            "🗑️ Eliminar informe",
+                                            key=f"pop_del_{inf_id}",
+                                            width="stretch",
+                                        ):
+                                            eliminar_informe_de_biblioteca(inf_id)
+                                            st.rerun()
+
+                                st.markdown(
+                                    f"<div class='nlm-card-body'>"
+                                    f"<div class='nlm-card-title' title='{html.escape(inf.get('titulo', ''))}'>"
+                                    f"{html.escape(inf.get('titulo', 'Informe sin título'))}</div>"
+                                    f"<div class='nlm-card-meta'>{html.escape(meta_linea)}</div>"
+                                    f"</div>",
+                                    unsafe_allow_html=True,
+                                )
+
+                                c_btn_open, c_btn_dl = st.columns([1.35, 1.0], gap="small")
+                                with c_btn_open:
+                                    if st.button(
+                                        "📖 Abrir",
+                                        key=f"card_open_{inf_id}",
+                                        width="stretch",
+                                    ):
+                                        st.session_state["informe_abierto_id"] = inf_id
+                                        st.rerun()
+                                with c_btn_dl:
+                                    if pdf_tarjeta:
+                                        st.download_button(
+                                            "📥 PDF",
+                                            data=pdf_tarjeta,
+                                            file_name=inf.get("nombre_pdf", "Informe_Viabilidad.pdf"),
+                                            mime="application/pdf",
+                                            key=f"card_dl_{inf_id}",
+                                            width="stretch",
+                                        )
