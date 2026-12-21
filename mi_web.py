@@ -1,18 +1,25 @@
-import streamlit as st
-import feedparser
-import unicodedata
-import pandas as pd
-from datetime import datetime, timedelta
+import hmac
+import html
+import io
 import json
 import os
 import re
-import io
 import tempfile
 import time
+import unicodedata
+from datetime import datetime
+
+import feedparser
+import pandas as pd
+import requests
+import streamlit as st
 from google import genai
+from google.genai import types
 from xhtml2pdf import pisa
 
+# ==============================================================================
 # --- 1. CONFIGURACIÓN DE LA PÁGINA ---
+# ==============================================================================
 st.set_page_config(page_title="Radar Pro Anerpro", page_icon="📡", layout="wide")
 
 # ==============================================================================
@@ -21,33 +28,45 @@ st.set_page_config(page_title="Radar Pro Anerpro", page_icon="📡", layout="wid
 st.markdown(
     """
     <style>
-        :root { --coral-red: #FF4B4B; --anerpro-blue: #002C5F; }
-        
+        :root { --coral-red: #FF4B4B; --anerpro-blue: #002C5F; --soft-bg: #F4F7FA; }
+
         /* Ocultar navegación y cabecera nativa de Streamlit */
         [data-testid="stSidebarNav"] { display: none !important; }
         [data-testid="stSidebarHeader"] { display: none !important; }
-        
+
         /* Subir la cabecera del cuerpo principal */
         .block-container {
-            padding-top: 3.5rem !important; 
+            padding-top: 3.0rem !important;
         }
 
-        /* Estilo de Cabecera con Antena */
+        /* Estilo de Cabecera con SVG */
         .radar-header {
             display: flex;
             align-items: center;
             gap: 15px;
-            margin-bottom: 25px;
-            border-bottom: 1px solid #eee;
-            padding-bottom: 15px;
+            margin-bottom: 20px;
+            border-bottom: 1px solid #e6e9ef;
+            padding-bottom: 14px;
         }
-        
+
         .radar-title {
-            font-size: 2.5rem;
+            font-size: 2.3rem;
             font-weight: 700;
             color: #31333F;
             margin: 0;
             line-height: 1.1;
+        }
+
+        /* Tarjetas de métricas limpias */
+        [data-testid="stMetric"] {
+            background-color: var(--soft-bg);
+            border: 1px solid #e6ecf5;
+            border-radius: 10px;
+            padding: 12px 16px;
+        }
+        [data-testid="stMetricValue"] {
+            color: var(--anerpro-blue);
+            font-weight: 700;
         }
 
         /* --- BOTONES --- */
@@ -55,19 +74,23 @@ st.markdown(
             background-color: var(--coral-red) !important;
             color: white !important;
             border: none !important;
-            padding: 0.4rem 1rem !important; 
+            padding: 0.45rem 1rem !important;
             font-weight: 600 !important;
             border-radius: 8px !important;
+            transition: opacity 0.2s ease;
+        }
+        .stButton button[kind="primary"]:hover, [data-testid="stFormSubmitButton"] button:hover {
+            opacity: 0.92;
         }
 
         /* Botón de Cerrar Sesión (Estilo Secundario en Sidebar) */
         [data-testid="stSidebar"] button[kind="secondary"] {
             border: 1px solid #ddd !important;
-            color: #888 !important;
+            color: #777 !important;
             background-color: transparent !important;
             border-radius: 8px !important;
             font-weight: 500 !important;
-            transition: all 0.3s ease;
+            transition: all 0.25s ease;
         }
         [data-testid="stSidebar"] button[kind="secondary"]:hover {
             border-color: var(--coral-red) !important;
@@ -78,13 +101,11 @@ st.markdown(
         [data-testid="stSidebar"] {
             background-color: #fcfcfc;
         }
-        
-        /* Quitar padding extra del sidebar para que el logo suba */
+
         [data-testid="stSidebarContent"] {
             padding-top: 1.5rem !important;
         }
 
-        /* Expander Menu - Eliminar huecos */
         .st-expander {
             margin-top: 0px !important;
         }
@@ -95,7 +116,6 @@ st.markdown(
             gap: 0px !important;
         }
 
-        /* Evitar cortes de texto en las opciones */
         [data-testid="stSidebar"] [data-testid="stRadio"] label {
             overflow: visible !important;
             padding: 5px 0px !important;
@@ -110,7 +130,6 @@ st.markdown(
             margin-bottom: 0px !important;
         }
 
-        /* Encabezado "Menu" */
         .st-expanderHeader {
             font-weight: bold !important;
             color: #31333F !important;
@@ -120,51 +139,32 @@ st.markdown(
         }
     </style>
     """,
-    unsafe_allow_html=True
+    unsafe_allow_html=True,
 )
 
-# --- ICONOS SVG PERSONALIZADOS ---
-def mostrar_cabecera(titulo, tipo_icono="radar"):
-    if tipo_icono == "lupa":
-        svg_code = '''<svg width="45" height="45" viewBox="0 0 24 24" fill="none" stroke="#31333F" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-            <circle cx="11" cy="11" r="8"></circle>
-            <line x1="21" y1="21" x2="16.65" y2="16.65" stroke="#FF4B4B" stroke-width="3"></line>
-        </svg>'''
-    elif tipo_icono == "carpeta":
-        svg_code = '''<svg width="45" height="45" viewBox="0 0 24 24" fill="none" stroke="#31333F" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-            <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path>
-            <line x1="12" y1="11" x2="12" y2="17" stroke="#FF4B4B" stroke-width="2.5"></line>
-            <line x1="9" y1="14" x2="15" y2="14" stroke="#FF4B4B" stroke-width="2.5"></line>
-        </svg>'''
-    elif tipo_icono == "documento":
-        svg_code = '''<svg width="45" height="45" viewBox="0 0 24 24" fill="none" stroke="#31333F" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-            <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path>
-            <polyline points="14 2 14 8 20 8" stroke="#FF4B4B" stroke-width="2"></polyline>
-            <line x1="16" y1="13" x2="8" y2="13" stroke="#FF4B4B" stroke-width="2.5"></line>
-            <line x1="16" y1="17" x2="8" y2="17" stroke="#FF4B4B" stroke-width="2.5"></line>
-        </svg>'''
-    else:
-        svg_code = '''<svg width="45" height="45" viewBox="0 0 24 24" fill="none" stroke="#31333F" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-            <circle cx="12" cy="12" r="10" stroke-width="1" opacity="0.2"></circle>
-            <line x1="12" y1="12" x2="19" y2="5" stroke="#FF4B4B" stroke-width="2.5"></line>
-            <circle cx="12" cy="12" r="2.5" fill="#FF4B4B" stroke="#FF4B4B"></circle>
-            <path d="M12 2a10 10 0 0 1 10 10" opacity="0.4" stroke="#FF4B4B"></path>
-        </svg>'''
+# ==============================================================================
+# --- 3. CONSTANTES Y CONFIGURACIÓN GLOBAL ---
+# ==============================================================================
+URL_FEED_BASE = (
+    "https://contrataciondelestado.es/sindicacion/sindicacion_643/"
+    "licitacionesPerfilesContratanteCompleto3.atom"
+)
+ARCHIVO_HISTORIAL = "historial_licitaciones.json"
+ARCHIVO_CONFIG = "config_busqueda.json"
 
-    st.markdown(
-        f"""
-        <div class="radar-header">
-            {svg_code}
-            <div class="radar-title">{titulo}</div>
-        </div>
-        """, unsafe_allow_html=True
-    )
+KEYWORDS_DEFAULT = [
+    "Confederación", "Hidrográfica", "Canales", "energia", "nuclear",
+    "hidrogeno", "eficiencia", "energetica", "energética", "cae",
+    "biomasa", "biogas", "edar", "tratamiento", "agua", "automatizacion",
+    "industria 4.0", "scada", "certificado", "autoconsumo", "plc",
+    "desalinizacion", "desaladora", "ciclo del agua", "telecontrol",
+    "digitalizacion industrial", "gemelo digital", "auditoria energetica", "PERTE",
+]
 
-# --- PROMPT MAESTRO ---
 PROMPT_MAESTRO = """
 Actúa como un Analista Experto en Contratación Pública. Contexto: ANERPRO es empresa EPCista (ciclo del agua, MT/BT, biogás, automatización). ROLECE: I-5-2; I-6-3; I-8-1; I-9-3; J-2-3; J-3-2; J-4-3; J-5-4; K-9-1; O-4-1; P-1-1; P-2-3; P-3-3; P-5-1; Q-1-3.
 
-ANALIZA los pliegos adjuntos y DEVUELVE ÚNICA Y EXCLUSIVAMENTE UN OBJETO JSON VÁLIDO con la siguiente estructura (sin texto extra):
+ANALIZA los pliegos adjuntos y DEVUELVE ÚNICA Y EXCLUSIVAMENTE UN OBJETO JSON VÁLIDO con la siguiente estructura (sin texto extra ni bloques Markdown):
 
 {
   "titulo_oferta": "Nombre exacto del proyecto",
@@ -186,592 +186,1001 @@ ANALIZA los pliegos adjuntos y DEVUELVE ÚNICA Y EXCLUSIVAMENTE UN OBJETO JSON V
 }
 """
 
-# --- 3. SISTEMA DE SEGURIDAD (PANTALLA DE INICIO COMPACTA) ---
+HTTP_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+    ),
+    "Accept": "application/atom+xml, application/xml, text/xml;q=0.9, */*;q=0.8",
+    "Accept-Language": "es-ES,es;q=0.9",
+}
+
+
+# ==============================================================================
+# --- 4. UTILIDADES DE INTERFAZ Y SEGURIDAD ---
+# ==============================================================================
+def obtener_secreto(clave):
+    """Lee un secreto de Streamlit de forma segura sin romper la app si falta secrets.toml."""
+    try:
+        return st.secrets[clave]
+    except Exception:
+        return None
+
+
+def mostrar_cabecera(titulo, tipo_icono="radar"):
+    """Muestra la cabecera corporativa con icono SVG personalizado."""
+    if tipo_icono == "lupa":
+        svg_code = """<svg width="42" height="42" viewBox="0 0 24 24" fill="none" stroke="#31333F" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="11" cy="11" r="8"></circle>
+            <line x1="21" y1="21" x2="16.65" y2="16.65" stroke="#FF4B4B" stroke-width="3"></line>
+        </svg>"""
+    elif tipo_icono == "carpeta":
+        svg_code = """<svg width="42" height="42" viewBox="0 0 24 24" fill="none" stroke="#31333F" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path>
+            <line x1="12" y1="11" x2="12" y2="17" stroke="#FF4B4B" stroke-width="2.5"></line>
+            <line x1="9" y1="14" x2="15" y2="14" stroke="#FF4B4B" stroke-width="2.5"></line>
+        </svg>"""
+    elif tipo_icono == "documento":
+        svg_code = """<svg width="42" height="42" viewBox="0 0 24 24" fill="none" stroke="#31333F" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path>
+            <polyline points="14 2 14 8 20 8" stroke="#FF4B4B" stroke-width="2"></polyline>
+            <line x1="16" y1="13" x2="8" y2="13" stroke="#FF4B4B" stroke-width="2.5"></line>
+            <line x1="16" y1="17" x2="8" y2="17" stroke="#FF4B4B" stroke-width="2.5"></line>
+        </svg>"""
+    else:
+        svg_code = """<svg width="42" height="42" viewBox="0 0 24 24" fill="none" stroke="#31333F" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="10" stroke-width="1" opacity="0.2"></circle>
+            <line x1="12" y1="12" x2="19" y2="5" stroke="#FF4B4B" stroke-width="2.5"></line>
+            <circle cx="12" cy="12" r="2.5" fill="#FF4B4B" stroke="#FF4B4B"></circle>
+            <path d="M12 2a10 10 0 0 1 10 10" opacity="0.4" stroke="#FF4B4B"></path>
+        </svg>"""
+
+    st.markdown(
+        f"""
+        <div class="radar-header">
+            {svg_code}
+            <div class="radar-title">{html.escape(titulo)}</div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+
 def check_password():
+    """Gestiona el acceso corporativo con manejo seguro de secretos."""
     if "password_correct" not in st.session_state:
         st.session_state["password_correct"] = False
-    if st.session_state["password_correct"]: return True
-    
+    if st.session_state["password_correct"]:
+        return True
+
     st.write("")
     st.write("")
     st.write("")
-    
-    col1, col2, col3 = st.columns([1.5, 1, 1.5])
-    
+
+    _, col2, _ = st.columns([1.5, 1, 1.5])
+
     with col2:
-        if os.path.exists("logo2.png"):
-            _, mid_logo, _ = st.columns([1, 1.2, 1])
-            with mid_logo:
-                st.image("logo2.png", width="stretch")
-        elif os.path.exists("logo2.jpg"): 
-            _, mid_logo, _ = st.columns([1, 1.2, 1])
-            with mid_logo:
-                st.image("logo2.jpg", width="stretch")
-        elif os.path.exists("logo.png"): 
-            _, mid_logo, _ = st.columns([1, 1.2, 1])
-            with mid_logo:
-                st.image("logo.png", width="stretch")
-            
-        st.markdown("<h3 style='text-align: center; color: #31333F; margin-top: 10px;'>bib analista de licitaciones</h3>", unsafe_allow_html=True)
-        
+        for logo_candidato in ("logo2.png", "logo2.jpg", "logo.png"):
+            if os.path.exists(logo_candidato):
+                _, mid_logo, _ = st.columns([1, 1.2, 1])
+                with mid_logo:
+                    st.image(logo_candidato, width="stretch")
+                break
+
+        st.markdown(
+            "<h3 style='text-align: center; color: #31333F; margin-top: 10px;'>"
+            "bib analista de licitaciones</h3>",
+            unsafe_allow_html=True,
+        )
+
+        secret_pwd = obtener_secreto("PASSWORD_WEB")
+        if not secret_pwd:
+            st.error(
+                "⚠️ No se encontró la clave `PASSWORD_WEB` en `.streamlit/secrets.toml` "
+                "(o en los Secrets de Streamlit Cloud)."
+            )
+            return False
+
         with st.form("login_form"):
             pwd = st.text_input("Contraseña corporativa:", type="password")
-            # En st.form_submit_button mantenemos use_container_width temporalmente si es necesario o probamos si soporta el nuevo
-            if st.form_submit_button("Entrar", use_container_width=True):
-                if pwd == st.secrets["PASSWORD_WEB"]:
+            if st.form_submit_button("Entrar", width="stretch"):
+                if hmac.compare_digest(str(pwd), str(secret_pwd)):
                     st.session_state["password_correct"] = True
                     st.rerun()
-                else: 
+                else:
                     st.error("❌ Contraseña incorrecta")
     return False
 
-if check_password():
-    # --- 4. CONFIGURACIÓN ---
-    URL_FEED_BASE = "https://contrataciondelestado.es/sindicacion/sindicacion_643/licitacionesPerfilesContratanteCompleto3.atom"
-    ARCHIVO_HISTORIAL = "historial_licitaciones.json"
-    ARCHIVO_CONFIG = "config_busqueda.json"
-    KEYWORDS_DEFAULT = ["Confederación", "Hidrográfica", "Canales", "energia", "nuclear", "hidrogeno", "eficiencia", "energetica", "energética", "cae", "biomasa", "biogas", "edar", "tratamiento", "agua", "automatizacion", "industria 4.0", "scada", "certificado", "autoconsumo", "plc", "desalinizacion", "desaladora", "ciclo del agua", "telecontrol", "digitalizacion industrial", "gemelo digital", "auditoria energetica", "PERTE"]
 
-    # --- 5. FUNCIONES DE EXTRACCIÓN Y MEMORIA ---
-    def cargar_configuracion():
-        if os.path.exists(ARCHIVO_CONFIG):
-            try:
-                with open(ARCHIVO_CONFIG, 'r', encoding='utf-8') as f:
-                    return json.load(f)
-            except: pass
-        return {"keywords": KEYWORDS_DEFAULT, "limite": 200000, "fecha_minima": datetime.now().strftime("%Y-%m-%d")}
-
-    def guardar_configuracion(keywords, limite, fecha_min):
+# ==============================================================================
+# --- 5. FUNCIONES DE EXTRACCIÓN, LIMPIEZA Y MEMORIA ---
+# ==============================================================================
+def cargar_configuracion():
+    """Carga los filtros persistentes desde disco."""
+    defaults = {
+        "keywords": KEYWORDS_DEFAULT,
+        "limite": 200000,
+        "fecha_minima": datetime.now().strftime("%Y-%m-%d"),
+        "paginas": 15,
+    }
+    if os.path.exists(ARCHIVO_CONFIG):
         try:
-            with open(ARCHIVO_CONFIG, 'w', encoding='utf-8') as f:
-                json.dump({
-                    "keywords": keywords, 
-                    "limite": limite,
-                    "fecha_minima": fecha_min.strftime("%Y-%m-%d")
-                }, f, indent=4)
-        except: pass
-
-    def normalizar(t): return ''.join(c for c in unicodedata.normalize('NFD', t.lower()) if unicodedata.category(c) != 'Mn') if t else ""
-    
-    def formatear_moneda(v):
-        if not v or "PDF" in str(v): return v
-        try:
-            l = "".join(c for c in str(v) if c.isdigit() or c in ".,")
-            if "." in l and "," in l: l = l.replace(".", "").replace(",", ".")
-            elif "," in l: l = l.replace(",", ".")
-            return f"{float(l):,.2f}".replace(",", "X").replace(".", ",").replace("X", ".") + " €"
-        except: return v
-
-    def extraer_organismo(e, res):
-        try:
-            m = re.search(r"(?:Órgano de Contratación|Organo de Contratacion):\s*(.*?)(?:;|\n|\||<|$)", res, re.I | re.S)
-            if m: 
-                return re.sub(r'<[^>]*>', '', m.group(1).strip())
-            elif e.get('author'): 
-                return e.author
-        except: pass
-        return "No detectado"
-
-    def extraer_presupuesto(res):
-        if not res: return "Ver en PDF"
-        try:
-            t = re.sub(r'<[^>]*>', ' ', res)
-            for p in [r"(?:Importe|Valor estimado|Presupuesto)[\s\w]*:\s*([\d\.\s]+(?:,\d{1,2})?)", r"([\d\.\s]+(?:\d{3})?,\d{2})\s*(?:EUR|€)"]:
-                m = re.search(p, t, re.I)
-                if m: return formatear_moneda(m.group(1).strip())
-        except: pass
-        return "Ver en PDF"
-
-    # ESACANER NUMERICO BLINDADO
-    def extraer_valor_numerico(res):
-        if not res: return None
-        try:
-            t = re.sub(r'<[^>]*>', ' ', res)
-            for p in [r"(?:Importe|Valor estimado|Presupuesto)[\s\w]*:\s*([\d\.\s]+(?:,\d{1,2})?)", r"([\d\.\s]+(?:\d{3})?,\d{2})\s*(?:EUR|€)"]:
-                m = re.search(p, t, re.I)
-                if m:
-                    val_str = m.group(1)
-                    l = "".join(c for c in str(val_str) if c.isdigit() or c in ".,")
-                    if "." in l and "," in l: 
-                        l = l.replace(".", "").replace(",", ".")
-                    elif "," in l: 
-                        l = l.replace(",", ".")
-                    try:
-                        return float(l)
-                    except ValueError:
-                        return None
+            with open(ARCHIVO_CONFIG, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                defaults.update(data)
         except Exception:
             pass
+    return defaults
+
+
+def guardar_configuracion(keywords, limite, fecha_min, paginas):
+    """Guarda los filtros del usuario en archivo JSON."""
+    try:
+        with open(ARCHIVO_CONFIG, "w", encoding="utf-8") as f:
+            json.dump(
+                {
+                    "keywords": keywords,
+                    "limite": int(limite),
+                    "fecha_minima": fecha_min.strftime("%Y-%m-%d"),
+                    "paginas": int(paginas),
+                },
+                f,
+                indent=4,
+                ensure_ascii=False,
+            )
+        return True
+    except Exception:
+        return False
+
+
+def normalizar(texto):
+    """Convierte a minúsculas y elimina tildes/diacríticos para búsqueda consistente."""
+    if not texto:
+        return ""
+    return "".join(
+        c for c in unicodedata.normalize("NFD", str(texto).lower())
+        if unicodedata.category(c) != "Mn"
+    )
+
+
+def compilar_patrones_keywords(keywords):
+    """
+    Compila expresiones regulares optimizadas por palabra clave:
+    - Siglas o términos muy cortos (<= 3 letras, ej. 'cae', 'plc'): exige palabra completa
+      (o plural opcional con 's') para evitar falsos positivos como 'caer' o 'recae'.
+    - Términos más largos: exige frontera al inicio para evitar coincidencias en medio de otra palabra.
+    """
+    patrones = []
+    vistas = set()
+    for kw in keywords:
+        kw_limpia = kw.strip()
+        kw_norm = normalizar(kw_limpia)
+        if not kw_norm or kw_norm in vistas:
+            continue
+        vistas.add(kw_norm)
+        if len(kw_norm) <= 3:
+            regex = re.compile(rf"\b{re.escape(kw_norm)}s?\b")
+        else:
+            regex = re.compile(rf"\b{re.escape(kw_norm)}")
+        patrones.append((kw_limpia.upper(), regex))
+    return patrones
+
+
+def parsear_numero_espanol(cadena):
+    """
+    Convierte cadenas monetarias en formato español o internacional a float de forma precisa.
+    Corrige el error clásico donde '250.000' se interpretaba como 250.0 en lugar de 250000.0.
+    """
+    if cadena is None:
+        return None
+    limpia = "".join(c for c in str(cadena) if c.isdigit() or c in ".,")
+    if not limpia:
         return None
 
-    # ESCANER DE FECHAS BLINDADO
-    def extraer_fecha_cierre(e, texto):
+    try:
+        # Caso 1: Tiene punto y coma -> determinar cuál va al final como separador decimal
+        if "." in limpia and "," in limpia:
+            if limpia.rfind(",") > limpia.rfind("."):
+                limpia = limpia.replace(".", "").replace(",", ".")
+            else:
+                limpia = limpia.replace(",", "")
+        # Caso 2: Solo comas
+        elif "," in limpia:
+            partes = limpia.split(",")
+            if len(partes) == 2 and len(partes[1]) in (1, 2):
+                limpia = limpia.replace(",", ".")
+            else:
+                limpia = limpia.replace(",", "")
+        # Caso 3: Solo puntos -> distinguir miles ('250.000' o '1.250.000') de decimales ('250000.50')
+        elif "." in limpia:
+            partes = limpia.split(".")
+            if len(partes) > 2 or (len(partes) == 2 and len(partes[1]) == 3):
+                limpia = limpia.replace(".", "")
+        return float(limpia)
+    except ValueError:
+        return None
+
+
+def formatear_moneda(valor):
+    """Formatea un valor numérico o cadena al formato estándar español (ej. 250.000,00 €)."""
+    if valor is None:
+        return "Ver en PDF"
+    if isinstance(valor, (int, float)):
+        num = float(valor)
+    else:
+        if "PDF" in str(valor):
+            return str(valor)
+        num = parsear_numero_espanol(valor)
+        if num is None:
+            return str(valor)
+    return f"{num:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".") + " €"
+
+
+def extraer_organismo(entry, resumen):
+    """Extrae el órgano de contratación desde el resumen o metadatos del feed Atom."""
+    try:
+        m = re.search(
+            r"(?:Órgano de Contratación|Organo de Contratacion)\s*:\s*(.*?)(?:;|\n|\||<|$)",
+            resumen or "",
+            re.I | re.S,
+        )
+        if m:
+            limpio = re.sub(r"<[^>]*>", "", m.group(1)).strip()
+            if limpio:
+                return limpio
+        if entry.get("author"):
+            return entry.author.strip()
+    except Exception:
+        pass
+    return "No detectado"
+
+
+def extraer_valor_numerico(resumen):
+    """Extrae el presupuesto numérico en euros desde el resumen de la licitación."""
+    if not resumen:
+        return None
+    try:
+        texto = re.sub(r"<[^>]*>", " ", resumen)
+        patrones = [
+            r"(?:Importe|Valor estimado|Presupuesto(?:\s+base)?(?:\s+de\s+licitaci.n)?)\s*[\w\s\(\)]*:\s*([\d\.\s]+(?:,\d{1,2})?)",
+            r"([\d\.]+(?:,\d{1,2})?)\s*(?:EUR|€)",
+        ]
+        for patron in patrones:
+            m = re.search(patron, texto, re.I)
+            if m:
+                valor = parsear_numero_espanol(m.group(1).strip())
+                if valor is not None and valor > 0:
+                    return valor
+    except Exception:
+        pass
+    return None
+
+
+def extraer_fecha_cierre(entry, texto):
+    """Extrae la fecha límite de presentación de ofertas en formato DD/MM/AAAA."""
+    try:
+        raw = str(entry).lower()
+        m1 = re.search(r"['\"]?(?:cbc_)?enddate['\"]?\s*:\s*['\"](\d{4}-\d{2}-\d{2})", raw)
+        if m1:
+            return datetime.strptime(m1.group(1), "%Y-%m-%d").strftime("%d/%m/%Y")
+    except Exception:
+        pass
+
+    if texto:
         try:
-            raw = str(e).lower()
-            m1 = re.search(r"['\"]?(?:cbc_)?enddate['\"]?\s*:\s*['\"](\d{4}-\d{2}-\d{2})", raw)
-            if m1: return datetime.strptime(m1.group(1), "%Y-%m-%d").strftime("%d/%m/%Y")
-        except Exception: 
-            pass
-            
-        if texto:
-            try:
-                m_html = re.search(r"(?:plazo|presentaci.n|l.mite|hasta).*?(?:>|:|\s)(?:&nbsp;|\s)*(\d{2}/\d{2}/\d{4}|\d{4}-\d{2}-\d{2})", texto, re.IGNORECASE | re.DOTALL)
-                if m_html: 
-                    f = m_html.group(1)
-                    if "-" in f: return datetime.strptime(f, "%Y-%m-%d").strftime("%d/%m/%Y")
-                    return f
-                    
-                t_limpio = re.sub(r'<[^>]*>', ' ', texto).lower()
-                m_txt = re.search(r"(?:plazo|presentaci.n|l.mite|hasta).{0,60}?(\d{2}/\d{2}/\d{4}|\d{4}-\d{2}-\d{2})", t_limpio)
-                if m_txt: 
-                    f = m_txt.group(1)
-                    if "-" in f: return datetime.strptime(f, "%Y-%m-%d").strftime("%d/%m/%Y")
-                    return f
-            except Exception: 
-                pass
-                
-        return "No indicada"
-
-    def cargar_historial():
-        if os.path.exists(ARCHIVO_HISTORIAL):
-            with open(ARCHIVO_HISTORIAL, 'r', encoding='utf-8') as f:
-                try: return json.load(f)
-                except: return []
-        return []
-
-    # --- 6. BARRA LATERAL ---
-    with st.sidebar:
-        if os.path.exists("logo.png"): 
-            st.image("logo.png", width=140)
-            
-        st.markdown('<hr style="margin: 5px 0px 15px 0px; border-top: 1.5px solid #e6e9ef;">', unsafe_allow_html=True)
-        
-        with st.expander("Menu", expanded=False):
-            opcion = st.radio(
-                "", 
-                ["🔍 Búsqueda Licitaciones", "📁 Archivo e Informes", "📄 Generación Informes"],
-                label_visibility="collapsed"
+            m_html = re.search(
+                r"(?:plazo|presentaci.n|l.mite|hasta).*?(?:>|:|\s)(?:&nbsp;|\s)*(\d{2}/\d{2}/\d{4}|\d{4}-\d{2}-\d{2})",
+                texto,
+                re.IGNORECASE | re.DOTALL,
             )
-        
-        st.markdown("<div style='height: 45vh;'></div>", unsafe_allow_html=True)
-        
-        if st.button("Cerrar Sesión", use_container_width=True):
+            if m_html:
+                f = m_html.group(1)
+                return datetime.strptime(f, "%Y-%m-%d").strftime("%d/%m/%Y") if "-" in f else f
+
+            t_limpio = re.sub(r"<[^>]*>", " ", texto).lower()
+            m_txt = re.search(
+                r"(?:plazo|presentaci.n|l.mite|hasta).{0,60}?(\d{2}/\d{2}/\d{4}|\d{4}-\d{2}-\d{2})",
+                t_limpio,
+            )
+            if m_txt:
+                f = m_txt.group(1)
+                return datetime.strptime(f, "%Y-%m-%d").strftime("%d/%m/%Y") if "-" in f else f
+        except Exception:
+            pass
+
+    return "No indicada"
+
+
+def fecha_esta_vigente(fecha_str, fecha_referencia=None):
+    """Comprueba si una fecha DD/MM/AAAA es igual o posterior a la fecha de referencia."""
+    if not fecha_str or fecha_str == "No indicada":
+        return True
+    ref = fecha_referencia or datetime.now().date()
+    try:
+        fecha_obj = datetime.strptime(fecha_str, "%d/%m/%Y").date()
+        return fecha_obj >= ref
+    except Exception:
+        return True
+
+
+def cargar_historial():
+    """Carga el historial de licitaciones desde archivo JSON."""
+    if os.path.exists(ARCHIVO_HISTORIAL):
+        try:
+            with open(ARCHIVO_HISTORIAL, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                return data if isinstance(data, list) else []
+        except Exception:
+            return []
+    return []
+
+
+def guardar_historial(lista_ofertas):
+    """Persiste el historial de licitaciones en disco."""
+    with open(ARCHIVO_HISTORIAL, "w", encoding="utf-8") as f:
+        json.dump(lista_ofertas, f, indent=4, ensure_ascii=False)
+
+
+def descargar_pagina_feed(session, url, timeout=20):
+    """Descarga una página del feed Atom con timeout y cabeceras estándar."""
+    respuesta = session.get(url, headers=HTTP_HEADERS, timeout=timeout)
+    respuesta.raise_for_status()
+    return feedparser.parse(respuesta.content)
+
+
+def extraer_json_limpio(texto_respuesta):
+    """Extrae y decodifica un objeto JSON incluso si el modelo añade texto o bloques Markdown."""
+    limpio = (texto_respuesta or "").strip()
+    limpio = re.sub(r"^```(?:json)?\s*", "", limpio, flags=re.IGNORECASE)
+    limpio = re.sub(r"\s*```$", "", limpio)
+
+    try:
+        return json.loads(limpio)
+    except json.JSONDecodeError:
+        inicio = limpio.find("{")
+        fin = limpio.rfind("}")
+        if inicio != -1 and fin != -1 and fin > inicio:
+            return json.loads(limpio[inicio : fin + 1])
+        raise ValueError("La IA no devolvió un JSON válido.")
+
+
+def sanitizar_nombre_archivo(texto, max_len=45):
+    """Convierte un título de oferta en un nombre de archivo seguro para Windows/Mac/Linux."""
+    base = normalizar(texto or "Licitacion")
+    base = re.sub(r"[^a-z0-9]+", "_", base).strip("_")
+    return (base[:max_len] or "Licitacion").strip("_")
+
+
+def construir_pdf_informe(datos):
+    """Genera el PDF corporativo escapando correctamente HTML/XML para evitar fallos en xhtml2pdf."""
+    esc = lambda s: html.escape(str(s or ""))
+
+    html_filas_tabla = "".join(
+        f"<tr><td><strong>{esc(fila.get('concepto', ''))}</strong></td>"
+        f"<td>{esc(fila.get('detalle', ''))}</td></tr>\n"
+        for fila in datos.get("datos_iniciales", [])
+    )
+    html_alcance = "".join(f"<li>{esc(i)}</li>" for i in datos.get("alcance", []))
+    html_pros = "".join(f"<li>{esc(i)}</li>" for i in datos.get("pros", []))
+    html_contras = "".join(f"<li>{esc(i)}</li>" for i in datos.get("contras", []))
+
+    ruta_logo = os.path.abspath("logo.png")
+    etiqueta_logo = f'<img src="{esc(ruta_logo)}" height="25" />' if os.path.exists(ruta_logo) else ""
+
+    html_final = f"""
+    <!DOCTYPE html>
+    <html>
+    <head>
+    <meta charset="UTF-8">
+    <style>
+        @page {{
+            size: A4;
+            margin-top: 3.5cm;
+            margin-bottom: 2.5cm;
+            margin-left: 1.5cm;
+            margin-right: 1.5cm;
+
+            @frame header_frame {{
+                -pdf-frame-content: header_content;
+                top: 1cm;
+                margin-left: 1.5cm;
+                margin-right: 1.5cm;
+                height: 1.5cm;
+            }}
+
+            @frame footer_frame {{
+                -pdf-frame-content: footer_content;
+                bottom: 1cm;
+                margin-left: 1.5cm;
+                margin-right: 1.5cm;
+                height: 1cm;
+            }}
+        }}
+
+        body {{ font-family: "Aptos", Helvetica, Arial, sans-serif; font-size: 12pt; color: #333333; }}
+        #header_content {{ text-align: right; }}
+        #footer_content {{ text-align: right; font-size: 10pt; color: #888888; }}
+
+        .titulo-principal {{
+            text-align: center; color: #002C5F; font-size: 16pt; font-weight: bold;
+            border-bottom: 1.5pt solid #002C5F; padding-bottom: 4pt; margin-bottom: 20pt;
+            text-transform: uppercase;
+        }}
+        .seccion {{
+            background-color: #F0F4F8; color: #002C5F; padding: 4pt 8pt; font-size: 13pt;
+            font-weight: bold; border-left: 3px solid #002C5F; margin-top: 15pt;
+            margin-bottom: 10pt; text-transform: uppercase;
+        }}
+        table {{ width: 100%; border-collapse: collapse; margin-bottom: 15pt; }}
+        th {{ background-color: #002C5F; color: white; padding: 6pt 8pt; text-align: left; font-size: 12pt; }}
+        td {{ padding: 6pt 8pt; border-bottom: 1pt solid #DDDDDD; font-size: 12pt; vertical-align: top; }}
+        tr:nth-child(even) {{ background-color: #FBFBFB; }}
+        ul {{ margin-top: 5pt; margin-bottom: 15pt; padding-left: 18pt; }}
+        li {{ margin-bottom: 5pt; text-align: justify; line-height: 1.4; }}
+        .nota {{ font-size: 14pt; font-weight: bold; color: #002C5F; margin-bottom: 5pt; }}
+        .pros {{ color: #006600; font-weight: bold; margin-bottom: 3pt; font-size: 12pt; }}
+        .contras {{ color: #990000; font-weight: bold; margin-bottom: 3pt; margin-top: 10pt; font-size: 12pt; }}
+        .texto-justificado {{ text-align: justify; line-height: 1.4; }}
+    </style>
+    </head>
+    <body>
+        <div id="header_content">{etiqueta_logo}</div>
+        <div id="footer_content">Página <pdf:pagenumber> de <pdf:pagecount></div>
+
+        <div class="titulo-principal">ANÁLISIS DE OFERTA: {esc(datos.get('titulo_oferta', ''))}</div>
+
+        <div class="seccion">1. DATOS INICIALES</div>
+        <table>
+            <tr><th width="22%">CONCEPTO</th><th>DETALLE</th></tr>
+            {html_filas_tabla}
+        </table>
+
+        <div class="seccion">2. ALCANCE</div>
+        <ul>{html_alcance}</ul>
+
+        <div class="seccion">3. ANÁLISIS DE VIABILIDAD</div>
+        <div class="pros">VENTAJAS (PROS):</div>
+        <ul>{html_pros}</ul>
+        <div class="contras">RIESGOS Y PENALIZACIONES (CONTRAS):</div>
+        <ul>{html_contras}</ul>
+
+        <div class="seccion">4. VALORACIÓN</div>
+        <div class="nota">PUNTUACIÓN: {esc(datos.get('valoracion_puntuacion', ''))}</div>
+        <div class="texto-justificado">{esc(datos.get('valoracion_texto', ''))}</div>
+    </body>
+    </html>
+    """
+
+    pdf_buf = io.BytesIO()
+    pisa_status = pisa.CreatePDF(html_final, dest=pdf_buf)
+    if pisa_status.err:
+        raise RuntimeError("No se pudo compilar el PDF corporativo con xhtml2pdf.")
+    return pdf_buf.getvalue()
+
+
+def renderizar_informe_pantalla(datos, pdf_bytes, nombre_pdf):
+    """Dibuja el informe analítico en Streamlit y muestra el botón de descarga persistente."""
+    st.markdown("---")
+    st.markdown(
+        f"<h2 style='text-align: center; color: var(--anerpro-blue);'>"
+        f"{html.escape(datos.get('titulo_oferta', 'Análisis de Licitación'))}</h2>",
+        unsafe_allow_html=True,
+    )
+
+    col_datos, col_alcance = st.columns([1, 1])
+
+    with col_datos:
+        st.markdown(
+            "<h4 style='color: var(--anerpro-blue); margin-bottom: 10px;'>📋 Datos Iniciales</h4>",
+            unsafe_allow_html=True,
+        )
+        df_datos = pd.DataFrame(datos.get("datos_iniciales", []))
+        if not df_datos.empty and {"concepto", "detalle"}.issubset(df_datos.columns):
+            df_mostrar = df_datos[["concepto", "detalle"]].copy()
+            df_mostrar.columns = ["Concepto", "Detalle"]
+            st.dataframe(df_mostrar, hide_index=True, width="stretch")
+
+    with col_alcance:
+        st.markdown(
+            "<h4 style='color: var(--anerpro-blue); margin-bottom: 10px;'>🎯 Alcance</h4>",
+            unsafe_allow_html=True,
+        )
+        for item in datos.get("alcance", []):
+            st.markdown(f"- {item}")
+
+    st.markdown(
+        "<h4 style='color: var(--anerpro-blue); margin-top: 20px;'>⚖️ Análisis de Viabilidad</h4>",
+        unsafe_allow_html=True,
+    )
+    col_pros, col_contras = st.columns(2)
+    with col_pros:
+        st.markdown("**🟢 VENTAJAS (PROS):**")
+        for item in datos.get("pros", []):
+            st.markdown(f"- {item}")
+    with col_contras:
+        st.markdown("**🔴 RIESGOS (CONTRAS):**")
+        for item in datos.get("contras", []):
+            st.markdown(f"- {item}")
+
+    st.markdown(
+        "<h4 style='color: var(--anerpro-blue); margin-top: 20px;'>🏆 Valoración Final</h4>",
+        unsafe_allow_html=True,
+    )
+    st.markdown(f"**PUNTUACIÓN:** {datos.get('valoracion_puntuacion', '')}")
+    st.info(datos.get("valoracion_texto", ""))
+
+    st.markdown("---")
+    _, col_descarga, _ = st.columns([1, 2, 1])
+    with col_descarga:
+        st.success("✅ Informe PDF listo para descargar.")
+        st.download_button(
+            "📥 Descargar Informe Anerpro (PDF)",
+            data=pdf_bytes,
+            file_name=nombre_pdf,
+            mime="application/pdf",
+            width="stretch",
+        )
+
+
+# ==============================================================================
+# --- 6. APLICACIÓN PRINCIPAL ---
+# ==============================================================================
+if check_password():
+    # --- BARRA LATERAL ---
+    with st.sidebar:
+        if os.path.exists("logo.png"):
+            st.image("logo.png", width=140)
+
+        st.markdown(
+            '<hr style="margin: 5px 0px 15px 0px; border-top: 1.5px solid #e6e9ef;">',
+            unsafe_allow_html=True,
+        )
+
+        with st.expander("Menu", expanded=True):
+            opcion = st.radio(
+                "Navegación",
+                ["🔍 Búsqueda Licitaciones", "📁 Archivo e Informes", "📄 Generación Informes"],
+                label_visibility="collapsed",
+            )
+
+        st.markdown("<div style='height: 38vh;'></div>", unsafe_allow_html=True)
+
+        if st.button("Cerrar Sesión", width="stretch"):
             st.session_state["password_correct"] = False
             st.rerun()
 
     config_tabla = {
-        "Enlace Oficial": st.column_config.LinkColumn("PDF", display_text="Ver Enlace"),
+        "Enlace Oficial": st.column_config.LinkColumn("Enlace", display_text="Ver Licitación"),
         "Publicado": st.column_config.TextColumn("Publicado", width="small"),
         "Fin Plazo": st.column_config.TextColumn("Fin Plazo", width="small"),
         "Importe": st.column_config.TextColumn("Importe", width="medium"),
-        "Organismo": st.column_config.TextColumn("Organismo", width="large")
+        "Organismo": st.column_config.TextColumn("Organismo", width="large"),
     }
 
+    # ==========================================================================
     # --- VISTA 1: BÚSQUEDA ---
+    # ==========================================================================
     if "Búsqueda" in opcion:
         mostrar_cabecera("Buscador de Licitaciones", "lupa")
-        st.write("Escaner en tiempo real de la Plataforma de Contratación del Estado.")
-        
-        # --- CARGAR CONFIGURACIÓN GUARDADA ---
+        st.write("Escáner en tiempo real de la Plataforma de Contratación del Estado (PLACE).")
+
         config_actual = cargar_configuracion()
         default_kw_str = ", ".join(config_actual.get("keywords", KEYWORDS_DEFAULT))
         default_limite = int(config_actual.get("limite", 200000))
+        default_paginas = int(config_actual.get("paginas", 15))
         try:
-            default_fecha_str = config_actual.get("fecha_minima", datetime.now().strftime("%Y-%m-%d"))
-            default_fecha = datetime.strptime(default_fecha_str, "%Y-%m-%d").date()
-        except:
+            default_fecha = datetime.strptime(
+                config_actual.get("fecha_minima", datetime.now().strftime("%Y-%m-%d")),
+                "%Y-%m-%d",
+            ).date()
+        except Exception:
             default_fecha = datetime.now().date()
-        
-        # --- CONTENEDOR ESTÉTICO MEJORADO Y ALINEADO ---
-        
-        # 1. Cajetín de palabras clave
-        col_keywords, col_vacia1 = st.columns([5, 1])
-        with col_keywords:
-            st.markdown("<p style='font-size: 1rem; font-weight: 600; margin-bottom: 5px; color: var(--anerpro-blue);'>Filtros de Búsqueda (separados por comas):</p>", unsafe_allow_html=True)
-            keywords_input = st.text_area("Filtros", value=default_kw_str, height=80, label_visibility="collapsed")
-                
-        # 2. Importe mínimo: Título ajustado y Cajetín pegado a continuación
-        col_lbl_imp, col_inp_imp, col_vacia2 = st.columns([0.6, 0.6, 4.8])
-        with col_lbl_imp:
-            st.markdown("<div style='margin-top: 6px;'><p style='font-size: 1rem; font-weight: 600; margin: 0; color: var(--anerpro-blue); white-space: nowrap;'>Importe mínimo (€):</p></div>", unsafe_allow_html=True)
-        with col_inp_imp:
-            limite_presupuesto = st.number_input("Importe", value=default_limite, step=50000, format="%d", label_visibility="collapsed")
-            
-        # 3. Fecha Fin de Plazo: Título ajustado y Cajetín pegado a continuación
-        col_lbl_fec, col_inp_fec, col_vacia3 = st.columns([0.6, 0.6, 4.8])
-        with col_lbl_fec:
-            st.markdown("<div style='margin-top: 6px;'><p style='font-size: 1rem; font-weight: 600; margin: 0; color: var(--anerpro-blue); white-space: nowrap;'>Fecha Fin de Plazo:</p></div>", unsafe_allow_html=True)
-        with col_inp_fec:
-            fecha_minima = st.date_input("Fecha", value=default_fecha, format="DD/MM/YYYY", label_visibility="collapsed")
-        
-        if keywords_input.strip():
-            keywords_activas = [k.strip() for k in keywords_input.split(',') if k.strip()]
-        else:
-            keywords_activas = []
-            
-        # 4. Botones alineados horizontalmente
-        st.write("") 
-        col_btn_guardar, col_btn_buscar, col_vacia4 = st.columns([1.5, 1.5, 3.0])
-        with col_btn_guardar:
-            btn_guardar = st.button("💾 Guardar Filtros", use_container_width=True)
-        with col_btn_buscar:
-            btn_buscar = st.button("🔍 Buscar Licitaciones", type="primary", use_container_width=True)
 
-        # Lógica explícita de guardado manual
+        # 1. Cajetín de palabras clave
+        col_keywords, _ = st.columns([5, 1])
+        with col_keywords:
+            st.markdown(
+                "<p style='font-size: 1rem; font-weight: 600; margin-bottom: 5px; "
+                "color: var(--anerpro-blue);'>Filtros de Búsqueda (separados por comas):</p>",
+                unsafe_allow_html=True,
+            )
+            keywords_input = st.text_area(
+                "Filtros", value=default_kw_str, height=85, label_visibility="collapsed"
+            )
+
+        # 2. Importe mínimo, Fecha Fin de Plazo y Profundidad de Escaneo
+        col_imp, col_fec, col_pag, _ = st.columns([1.1, 1.1, 1.1, 1.7])
+        with col_imp:
+            st.markdown(
+                "<p style='font-size: 0.95rem; font-weight: 600; margin-bottom: 4px; "
+                "color: var(--anerpro-blue);'>Importe mínimo (€):</p>",
+                unsafe_allow_html=True,
+            )
+            limite_presupuesto = st.number_input(
+                "Importe", value=default_limite, min_value=0, step=50000, format="%d",
+                label_visibility="collapsed",
+            )
+        with col_fec:
+            st.markdown(
+                "<p style='font-size: 0.95rem; font-weight: 600; margin-bottom: 4px; "
+                "color: var(--anerpro-blue);'>Fecha Fin de Plazo mínima:</p>",
+                unsafe_allow_html=True,
+            )
+            fecha_minima = st.date_input(
+                "Fecha", value=default_fecha, format="DD/MM/YYYY", label_visibility="collapsed"
+            )
+        with col_pag:
+            st.markdown(
+                "<p style='font-size: 0.95rem; font-weight: 600; margin-bottom: 4px; "
+                "color: var(--anerpro-blue);'>Páginas a escanear:</p>",
+                unsafe_allow_html=True,
+            )
+            paginas_a_escanear = st.number_input(
+                "Páginas", min_value=1, max_value=40, value=default_paginas, step=5,
+                label_visibility="collapsed",
+            )
+
+        keywords_activas = (
+            [k.strip() for k in keywords_input.split(",") if k.strip()]
+            if keywords_input.strip()
+            else []
+        )
+
+        # 3. Botones de acción
+        st.write("")
+        col_btn_guardar, col_btn_buscar, _ = st.columns([1.4, 1.6, 3.0])
+        with col_btn_guardar:
+            btn_guardar = st.button("💾 Guardar Filtros", width="stretch")
+        with col_btn_buscar:
+            btn_buscar = st.button("🔍 Buscar Licitaciones", type="primary", width="stretch")
+
         if btn_guardar:
-            guardar_configuracion(keywords_activas, limite_presupuesto, fecha_minima)
-            st.success("✅ ¡Filtros guardados con éxito! Se cargarán automáticamente cuando inicies sesión.")
-        
-        # Ejecución del buscador
+            if guardar_configuracion(keywords_activas, limite_presupuesto, fecha_minima, paginas_a_escanear):
+                st.success("✅ ¡Filtros guardados! Se cargarán automáticamente en futuras sesiones.")
+            else:
+                st.error("❌ No se pudo guardar la configuración en disco.")
+
         if btn_buscar:
             if not keywords_activas:
                 st.warning("⚠️ Introduce al menos una palabra clave para iniciar la búsqueda.")
             else:
-                with st.spinner('Conectando con el Estado y paginando hacia atrás (Escaneo Profundo)...'):
-                    encontradas = []
-                    enlaces_escaneados = set() 
-                    
-                    url_actual = URL_FEED_BASE
-                    paginas_a_escanear = 15 
-                    paginas_leidas = 0
-                    ofertas_descartadas_por_precio = 0 
-                    ofertas_descartadas_por_fecha = 0 
-                    
-                    # Motor de Paginación Mejorado
-                    for pagina in range(paginas_a_escanear):
-                        if not url_actual: break 
-                        
+                patrones_kw = compilar_patrones_keywords(keywords_activas)
+                encontradas = []
+                enlaces_escaneados = set()
+
+                url_actual = URL_FEED_BASE
+                paginas_leidas = 0
+                total_revisadas = 0
+                descartadas_precio = 0
+                descartadas_fecha = 0
+                error_red = None
+
+                progreso_texto = st.empty()
+                barra_progreso = st.progress(0)
+
+                with requests.Session() as session:
+                    for pagina in range(int(paginas_a_escanear)):
+                        if not url_actual:
+                            break
+                        progreso_texto.info(
+                            f"📡 Escaneando página {pagina + 1} de {int(paginas_a_escanear)} en PLACE..."
+                        )
                         try:
-                            # Al ejecutarse en local (fuera de Streamlit Cloud) 
-                            # ya no necesitamos camuflarnos.
-                            feed = feedparser.parse(url_actual)
+                            feed = descargar_pagina_feed(session, url_actual, timeout=20)
                             if not feed.entries:
                                 break
-                        except Exception:
+                        except Exception as ex:
+                            error_red = str(ex)
                             break
-                            
+
                         paginas_leidas += 1
-                        
+
                         for e in feed.entries:
+                            total_revisadas += 1
                             try:
-                                if e.link in enlaces_escaneados: continue
-                                    
-                                res = e.summary if 'summary' in e else ""
-                                txt = normalizar(e.title + " " + res)
-                                
-                                coin = sorted(list(set([k.upper() for k in keywords_activas if normalizar(k) in txt])))
-                                
-                                if coin:
-                                    f_cierre = extraer_fecha_cierre(e, res)
-                                    es_valida = True
-                                    
-                                    # FILTRO POR FECHA DE CIERRE
-                                    if f_cierre != "No indicada":
-                                        try:
-                                            partes = f_cierre.split('/')
-                                            if len(partes) == 3 and len(partes[2]) == 4:
-                                                fecha_obj = datetime.strptime(f_cierre, "%d/%m/%Y").date()
-                                                if fecha_obj < fecha_minima:
-                                                    ofertas_descartadas_por_fecha += 1
-                                                    es_valida = False
-                                        except Exception:
-                                            pass 
-                                            
-                                    if not es_valida: continue
-                                    
-                                    val_num = extraer_valor_numerico(res)
-                                    if val_num is not None and val_num < limite_presupuesto:
-                                        ofertas_descartadas_por_precio += 1
-                                        continue
-                                    
-                                    try: 
-                                        f_pub = datetime(*e.published_parsed[:3]).strftime("%d/%m/%Y")
-                                    except: 
-                                        f_pub = datetime.now().strftime("%d/%m/%Y")
-                                    
-                                    enlaces_escaneados.add(e.link)
-                                    encontradas.append({
+                                link_oficial = e.get("link", "")
+                                if not link_oficial or link_oficial in enlaces_escaneados:
+                                    continue
+
+                                res = e.get("summary", "")
+                                titulo = e.get("title", "Sin título")
+                                txt = normalizar(f"{titulo} {res}")
+
+                                coin = sorted(
+                                    {etiqueta for etiqueta, rx in patrones_kw if rx.search(txt)}
+                                )
+                                if not coin:
+                                    continue
+
+                                f_cierre = extraer_fecha_cierre(e, res)
+                                if not fecha_esta_vigente(f_cierre, fecha_minima):
+                                    descartadas_fecha += 1
+                                    continue
+
+                                val_num = extraer_valor_numerico(res)
+                                if val_num is not None and val_num < limite_presupuesto:
+                                    descartadas_precio += 1
+                                    continue
+
+                                try:
+                                    f_pub = datetime(*e.published_parsed[:3]).strftime("%d/%m/%Y")
+                                except Exception:
+                                    f_pub = datetime.now().strftime("%d/%m/%Y")
+
+                                enlaces_escaneados.add(link_oficial)
+                                encontradas.append(
+                                    {
                                         "Publicado": f_pub,
                                         "Organismo": extraer_organismo(e, res),
-                                        "Título": e.title,
-                                        "Importe": extraer_presupuesto(res),
+                                        "Título": titulo,
+                                        "Importe": formatear_moneda(val_num),
                                         "Fin Plazo": f_cierre,
                                         "Palabras Detectadas": ", ".join(coin),
-                                        "Enlace Oficial": e.link
-                                    })
+                                        "Enlace Oficial": link_oficial,
+                                    }
+                                )
                             except Exception:
-                                pass 
-                                
+                                continue
+
                         url_siguiente = None
-                        if hasattr(feed, 'feed') and 'links' in feed.feed:
+                        if hasattr(feed, "feed") and "links" in feed.feed:
                             for link in feed.feed.links:
-                                if link.get('rel') == 'next':
-                                    url_siguiente = link.get('href')
+                                if link.get("rel") == "next":
+                                    url_siguiente = link.get("href")
                                     break
-                        url_actual = url_siguiente 
-                    
+                        url_actual = url_siguiente
+                        barra_progreso.progress((pagina + 1) / int(paginas_a_escanear))
+
+                progreso_texto.empty()
+                barra_progreso.empty()
+
+                if error_red and paginas_leidas == 0:
+                    st.error(
+                        f"❌ No se pudo conectar con la Plataforma de Contratación del Estado: {error_red}"
+                    )
+                else:
+                    if error_red:
+                        st.warning(
+                            f"⚠️ La conexión se interrumpió tras leer {paginas_leidas} páginas. "
+                            "Se muestran los resultados recuperados hasta ese momento."
+                        )
+
                     hist = cargar_historial()
-                    vistos = {o["Enlace Oficial"] for o in hist}
+                    vistos = {o.get("Enlace Oficial") for o in hist}
                     nuevas = [o for o in encontradas if o["Enlace Oficial"] not in vistos]
-                    
-                    # Mensajes dinámicos
-                    texto_filtros = ""
-                    if ofertas_descartadas_por_precio > 0:
-                        texto_filtros += f"🚫 {ofertas_descartadas_por_precio} descartadas por debajo de {limite_presupuesto:,.0f} €. "
-                    if ofertas_descartadas_por_fecha > 0:
-                        texto_filtros += f"⏳ {ofertas_descartadas_por_fecha} descartadas por caducar antes del {fecha_minima.strftime('%d/%m/%Y')}. "
+
+                    # Resumen con métricas
+                    m1, m2, m3, m4 = st.columns(4)
+                    m1.metric("Páginas escaneadas", f"{paginas_leidas} ({total_revisadas} ítems)")
+                    m2.metric("Nuevas detectadas", len(nuevas))
+                    m3.metric("Descartadas por importe", descartadas_precio)
+                    m4.metric("Descartadas por plazo", descartadas_fecha)
+                    st.write("")
 
                     if nuevas:
                         hist.extend(nuevas)
-                        with open(ARCHIVO_HISTORIAL, 'w', encoding='utf-8') as f: json.dump(hist, f, indent=4)
-                        st.success(f"¡Detectadas {len(nuevas)} nuevas licitaciones en las últimas {paginas_leidas} páginas del Estado!")
-                        if texto_filtros:
-                            st.info(texto_filtros)
-                        # Nota: st.dataframe todavía requiere use_container_width en algunas versiones, pero fallará con el mismo warning si ya cambió la API
-                        st.dataframe(pd.DataFrame(nuevas), column_config=config_tabla, hide_index=True, use_container_width=True)
-                    elif len(encontradas) > 0: 
-                        st.info(f"Se han escaneado {paginas_leidas} páginas del Estado y detectado {len(encontradas)} ofertas con tus criterios, pero ya están todas guardadas en tu 'Archivo e Informes'. No hay novedades recientes.")
-                        if texto_filtros:
-                            st.info(texto_filtros)
-                    else: 
-                        st.info("No se ha encontrado ninguna oferta vigente en la plataforma con tus palabras clave y los límites de presupuesto/fecha.")
-                        if texto_filtros:
-                            st.info(f"Sin embargo, sí se encontraron ofertas que no pasaron los filtros: {texto_filtros}")
+                        guardar_historial(hist)
+                        st.success(
+                            f"¡Detectadas {len(nuevas)} nuevas licitaciones y guardadas en el Archivo!"
+                        )
+                        st.dataframe(
+                            pd.DataFrame(nuevas),
+                            column_config=config_tabla,
+                            hide_index=True,
+                            width="stretch",
+                        )
+                    elif encontradas:
+                        st.info(
+                            f"Se detectaron {len(encontradas)} ofertas que cumplen tus criterios, "
+                            "pero todas estaban ya guardadas en 'Archivo e Informes'."
+                        )
+                    else:
+                        st.info(
+                            "No se ha encontrado ninguna licitación vigente con tus filtros actuales."
+                        )
 
+    # ==========================================================================
     # --- VISTA 2: ARCHIVO ---
+    # ==========================================================================
     elif "Archivo" in opcion:
         mostrar_cabecera("Historial de Licitaciones", "carpeta")
         hist = cargar_historial()
+
         if hist:
-            df = pd.DataFrame(list(reversed(hist)))
-            busq = st.text_input("🔍 Filtrar por Organismo o Título:")
+            df_total = pd.DataFrame(list(reversed(hist)))
+
+            # Métricas rápidas del archivo
+            total_ofertas = len(df_total)
+            vigentes_mask = df_total["Fin Plazo"].apply(fecha_esta_vigente)
+            total_vigentes = int(vigentes_mask.sum())
+            importes_num = df_total["Importe"].apply(parsear_numero_espanol).dropna()
+            suma_importes = importes_num.sum() if not importes_num.empty else 0.0
+
+            k1, k2, k3 = st.columns(3)
+            k1.metric("Total en Archivo", total_ofertas)
+            k2.metric("Con plazo vigente / sin fecha", total_vigentes)
+            k3.metric("Volumen acumulado detectado", formatear_moneda(suma_importes))
+            st.write("")
+
+            col_busq, col_chk = st.columns([3.5, 1.5])
+            with col_busq:
+                busq = st.text_input("🔍 Filtrar por Organismo, Título o Palabra clave:")
+            with col_chk:
+                st.write("")
+                st.write("")
+                solo_vigentes = st.checkbox("Ocultar caducadas", value=False)
+
+            df = df_total.copy()
+            if solo_vigentes:
+                df = df[df["Fin Plazo"].apply(fecha_esta_vigente)]
             if busq:
-                df = df[df.apply(lambda r: busq.lower() in r.astype(str).str.lower().str.cat(), axis=1)]
-            
-            st.dataframe(df, column_config=config_tabla, hide_index=True, use_container_width=True)
-            
-            col1, col2, col3 = st.columns([1.5, 1.5, 5])
+                busq_norm = normalizar(busq)
+                df = df[
+                    df.apply(
+                        lambda r: busq_norm in normalizar(" ".join(r.astype(str))),
+                        axis=1,
+                    )
+                ]
+
+            st.dataframe(df, column_config=config_tabla, hide_index=True, width="stretch")
+
+            col1, col2, col3 = st.columns([1.6, 1.6, 4.8])
             with col1:
                 buffer = io.BytesIO()
-                with pd.ExcelWriter(buffer, engine='openpyxl') as writer: df.to_excel(writer, index=False)
-                st.download_button("📥 Descargar Excel", data=buffer.getvalue(), file_name="Radar_Anerpro.xlsx", use_container_width=True)
-            with col2:
-                if st.button("🗑️ Reset Historial", use_container_width=True):
-                    if os.path.exists(ARCHIVO_HISTORIAL): os.remove(ARCHIVO_HISTORIAL)
-                    st.rerun()
-        else: 
-            st.info("El historial está vacío.")
+                with pd.ExcelWriter(buffer, engine="openpyxl") as writer:
+                    df.to_excel(writer, index=False, sheet_name="Licitaciones")
+                st.download_button(
+                    "📥 Descargar Excel",
+                    data=buffer.getvalue(),
+                    file_name=f"Radar_Anerpro_{datetime.now().strftime('%Y%m%d')}.xlsx",
+                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    width="stretch",
+                )
 
+            with col2:
+                if "confirmar_reset" not in st.session_state:
+                    st.session_state["confirmar_reset"] = False
+
+                if not st.session_state["confirmar_reset"]:
+                    if st.button("🗑️ Reset Historial", width="stretch"):
+                        st.session_state["confirmar_reset"] = True
+                        st.rerun()
+                else:
+                    c_si, c_no = st.columns(2)
+                    with c_si:
+                        if st.button("Sí, borrar", type="primary", width="stretch"):
+                            if os.path.exists(ARCHIVO_HISTORIAL):
+                                os.remove(ARCHIVO_HISTORIAL)
+                            st.session_state["confirmar_reset"] = False
+                            st.rerun()
+                    with c_no:
+                        if st.button("Cancelar", width="stretch"):
+                            st.session_state["confirmar_reset"] = False
+                            st.rerun()
+        else:
+            st.info("El historial está vacío. Ejecuta una búsqueda para empezar a guardar ofertas.")
+
+    # ==========================================================================
     # --- VISTA 3: GENERACIÓN INFORMES ---
+    # ==========================================================================
     elif "Generación" in opcion:
         mostrar_cabecera("Generación de Informes", "documento")
-        st.write("Carga los pliegos PDF para generar el informe corporativo.")
-        
+        st.write("Carga los pliegos PDF (PCAP, PPT, Cuadro de Características) para generar el informe corporativo.")
+
         if "uploader_key" not in st.session_state:
             st.session_state["uploader_key"] = 1
-            
-        archivos = st.file_uploader("Subir pliegos", type="pdf", accept_multiple_files=True, key=f"pdf_uploader_{st.session_state['uploader_key']}")
-        
+
+        archivos = st.file_uploader(
+            "Subir pliegos",
+            type="pdf",
+            accept_multiple_files=True,
+            key=f"pdf_uploader_{st.session_state['uploader_key']}",
+        )
+
         col_btn1, col_btn2, _ = st.columns([1.5, 1.5, 6], gap="small")
         with col_btn1:
-            btn_analizar = st.button("Generar Análisis", type="primary", use_container_width=True)
+            btn_analizar = st.button("Generar Análisis", type="primary", width="stretch")
         with col_btn2:
-            if st.button("Eliminar Adjuntos", use_container_width=True):
+            if st.button("Eliminar Adjuntos", width="stretch"):
                 st.session_state["uploader_key"] += 1
+                st.session_state.pop("ultimo_informe", None)
                 st.rerun()
-        
-        if btn_analizar and archivos:
-            with st.spinner("🧠 Analizando documentos con Gemini 2.5 Flash..."):
-                try:
-                    client = genai.Client(api_key=st.secrets["GEMINI_API_KEY"])
-                    docs_ia, rutas = [], []
-                    for f in archivos:
-                        with tempfile.NamedTemporaryFile(delete=False, suffix=".pdf") as tmp:
-                            tmp.write(f.getvalue())
-                            rutas.append(tmp.name)
-                            docs_ia.append(client.files.upload(file=tmp.name))
-                    
-                    max_reintentos = 5
-                    response = None
-                    tiempo_espera = 2
-                    
-                    aviso_estado = st.empty() 
-                    
-                    for intento in range(max_reintentos):
+
+        if btn_analizar:
+            if not archivos:
+                st.warning("⚠️ Sube al menos un pliego en formato PDF antes de generar el análisis.")
+            else:
+                api_key = obtener_secreto("GEMINI_API_KEY")
+                if not api_key or api_key == "TU_CLAVE_API_DE_GEMINI_AQUI":
+                    st.error(
+                        "⚠️ Falta configurar una clave válida `GEMINI_API_KEY` en `.streamlit/secrets.toml`."
+                    )
+                else:
+                    with st.spinner("🧠 Analizando documentos con Gemini 2.5 Flash..."):
+                        client = None
+                        docs_ia, rutas = [], []
                         try:
-                            response = client.models.generate_content(
-                                model='gemini-2.5-flash', 
-                                contents=[PROMPT_MAESTRO] + docs_ia
-                            )
-                            aviso_estado.empty() 
-                            break 
-                        except Exception as api_e:
-                            error_str = str(api_e)
-                            if "503" in error_str or "UNAVAILABLE" in error_str or "429" in error_str:
-                                if intento < max_reintentos - 1:
-                                    aviso_estado.warning(f"⏳ Los servidores de Google están saturados ahora mismo. Forzando reintento en {tiempo_espera}s... (Intento {intento + 1}/{max_reintentos})")
-                                    time.sleep(tiempo_espera)
-                                    tiempo_espera *= 2
-                                    continue
-                            raise api_e
+                            client = genai.Client(api_key=api_key)
+                            for f in archivos:
+                                with tempfile.NamedTemporaryFile(delete=False, suffix=".pdf") as tmp:
+                                    tmp.write(f.getvalue())
+                                    rutas.append(tmp.name)
+                                    docs_ia.append(client.files.upload(file=tmp.name))
 
-                    for r in rutas: os.remove(r)
-                    
-                    # Regex brutal para atrapar solo el JSON por si Gemini añade texto residual
-                    match = re.search(r'\{.*\}', response.text, re.DOTALL)
-                    if match:
-                        json_str = match.group(0)
-                        datos = json.loads(json_str)
-                    else:
-                        raise ValueError("No se pudo extraer JSON de la respuesta.")
-                    
-                    st.markdown("---")
-                    st.markdown(f"<h2 style='text-align: center; color: var(--anerpro-blue);'>{datos.get('titulo_oferta', 'Análisis de Licitación')}</h2>", unsafe_allow_html=True)
-                    
-                    col_datos, col_alcance = st.columns([1, 1])
-                    
-                    with col_datos:
-                        st.markdown("<h4 style='color: var(--anerpro-blue); margin-bottom: 10px;'>📋 Datos Iniciales</h4>", unsafe_allow_html=True)
-                        df_datos = pd.DataFrame(datos.get('datos_iniciales', []))
-                        if not df_datos.empty and "concepto" in df_datos.columns:
-                            df_datos.columns = ["Concepto", "Detalle"]
-                            st.dataframe(df_datos, hide_index=True, use_container_width=True)
-                            
-                    with col_alcance:
-                        st.markdown("<h4 style='color: var(--anerpro-blue); margin-bottom: 10px;'>🎯 Alcance</h4>", unsafe_allow_html=True)
-                        for item in datos.get('alcance', []):
-                            st.markdown(f"- {item}")
-                            
-                    st.markdown("<h4 style='color: var(--anerpro-blue); margin-top: 20px;'>⚖️ Análisis de Viabilidad</h4>", unsafe_allow_html=True)
-                    col_pros, col_contras = st.columns(2)
-                    with col_pros:
-                        st.markdown("**🟢 VENTAJAS (PROS):**")
-                        for item in datos.get('pros', []):
-                            st.markdown(f"- {item}")
-                    with col_contras:
-                        st.markdown("**🔴 RIESGOS (CONTRAS):**")
-                        for item in datos.get('contras', []):
-                            st.markdown(f"- {item}")
-                            
-                    st.markdown("<h4 style='color: var(--anerpro-blue); margin-top: 20px;'>🏆 Valoración Final</h4>", unsafe_allow_html=True)
-                    st.markdown(f"**PUNTUACIÓN:** {datos.get('valoracion_puntuacion', '')}")
-                    st.info(datos.get('valoracion_texto', ''))
-                    
-                    st.markdown("---")
-                    
-                    html_filas_tabla = ""
-                    for fila in datos.get('datos_iniciales', []):
-                        html_filas_tabla += f"<tr><td><strong>{fila.get('concepto', '')}</strong></td><td>{fila.get('detalle', '')}</td></tr>\n"
-                        
-                    html_alcance = "".join([f"<li>{i}</li>" for i in datos.get('alcance', [])])
-                    html_pros = "".join([f"<li>{i}</li>" for i in datos.get('pros', [])])
-                    html_contras = "".join([f"<li>{i}</li>" for i in datos.get('contras', [])])
-                    
-                    ruta_logo = os.path.abspath("logo.png") 
-                    etiqueta_logo = f'<img src="{ruta_logo}" height="25" />' if os.path.exists(ruta_logo) else ''
-                    
-                    html_final = f"""
-                    <!DOCTYPE html>
-                    <html>
-                    <head>
-                    <meta charset="UTF-8">
-                    <style>
-                        @page {{
-                            size: A4;
-                            margin-top: 3.5cm; 
-                            margin-bottom: 2.5cm; 
-                            margin-left: 1.5cm;
-                            margin-right: 1.5cm;
-                            
-                            @frame header_frame {{
-                                -pdf-frame-content: header_content;
-                                top: 1cm;
-                                margin-left: 1.5cm;
-                                margin-right: 1.5cm;
-                                height: 1.5cm;
-                            }}
-                            
-                            @frame footer_frame {{
-                                -pdf-frame-content: footer_content;
-                                bottom: 1cm;
-                                margin-left: 1.5cm;
-                                margin-right: 1.5cm;
-                                height: 1cm;
-                            }}
-                        }}
-                        
-                        /* FUENTE APTOS Y TAMAÑO 12PT (Igual que Word) */
-                        body {{ font-family: "Aptos", Helvetica, Arial, sans-serif; font-size: 12pt; color: #333333; }}
-                        
-                        #header_content {{ text-align: right; }}
-                        #footer_content {{ text-align: right; font-size: 10pt; color: #888888; }}
-                        
-                        .titulo-principal {{ text-align: center; color: #002C5F; font-size: 16pt; font-weight: bold; border-bottom: 1.5pt solid #002C5F; padding-bottom: 4pt; margin-bottom: 20pt; text-transform: uppercase; }}
-                        
-                        .seccion {{ background-color: #F0F4F8; color: #002C5F; padding: 4pt 8pt; font-size: 13pt; font-weight: bold; border-left: 3px solid #002C5F; margin-top: 15pt; margin-bottom: 10pt; text-transform: uppercase; }}
-                        
-                        table {{ width: 100%; border-collapse: collapse; margin-bottom: 15pt; }}
-                        th {{ background-color: #002C5F; color: white; padding: 6pt 8pt; text-align: left; font-size: 12pt; }}
-                        td {{ padding: 6pt 8pt; border-bottom: 1pt solid #DDDDDD; font-size: 12pt; vertical-align: top; }}
-                        tr:nth-child(even) {{ background-color: #FBFBFB; }}
-                        
-                        ul {{ margin-top: 5pt; margin-bottom: 15pt; padding-left: 18pt; }}
-                        li {{ margin-bottom: 5pt; text-align: justify; line-height: 1.4; }}
-                        .nota {{ font-size: 14pt; font-weight: bold; color: #002C5F; margin-bottom: 5pt; }}
-                        .pros {{ color: #006600; font-weight: bold; margin-bottom: 3pt; font-size: 12pt; }}
-                        .contras {{ color: #990000; font-weight: bold; margin-bottom: 3pt; margin-top: 10pt; font-size: 12pt; }}
-                        .texto-justificado {{ text-align: justify; line-height: 1.4; }}
-                    </style>
-                    </head>
-                    <body>
-                        <div id="header_content">{etiqueta_logo}</div>
-                        
-                        <div id="footer_content">Página <pdf:pagenumber> de <pdf:pagecount></div>
+                            max_reintentos = 5
+                            response = None
+                            tiempo_espera = 2
+                            aviso_estado = st.empty()
 
-                        <div class="titulo-principal">ANÁLISIS DE OFERTA: {datos.get('titulo_oferta', '')}</div>
-                        
-                        <div class="seccion">1. DATOS INICIALES</div>
-                        <table>
-                            <tr><th width="20%">CONCEPTO</th><th>DETALLE</th></tr>
-                            {html_filas_tabla}
-                        </table>
-                        
-                        <div class="seccion">2. ALCANCE</div>
-                        <ul>
-                            {html_alcance}
-                        </ul>
-                        
-                        <div class="seccion">3. ANÁLISIS DE VIABILIDAD</div>
-                        
-                        <div class="pros">VENTAJAS (PROS):</div>
-                        <ul>
-                            {html_pros}
-                        </ul>
-                        
-                        <div class="contras">RIESGOS Y PENALIZACIONES (CONTRAS):</div>
-                        <ul>
-                            {html_contras}
-                        </ul>
-                        
-                        <div class="seccion">4. VALORACIÓN</div>
-                        <div class="nota">PUNTUACIÓN: {datos.get('valoracion_puntuacion', '')}</div>
-                        <div class="texto-justificado">{datos.get('valoracion_texto', '')}</div>
-                    </body>
-                    </html>
-                    """
-                    pdf_buf = io.BytesIO()
-                    pisa.CreatePDF(html_final, dest=pdf_buf)
-                    
-                    _, col_descarga, _ = st.columns([1, 2, 1])
-                    with col_descarga:
-                        st.success("✅ Informe PDF listo para descargar.")
-                        st.download_button("📥 Descargar Informe Anerpro (PDF)", data=pdf_buf.getvalue(), file_name=f"Analisis_{datetime.now().strftime('%Y%m%d')}.pdf", mime="application/pdf", use_container_width=True)
-                
-                except Exception as e: 
-                    error_str = str(e)
-                    if "503" in error_str or "UNAVAILABLE" in error_str:
-                        st.error("❌ **Google Gemini Caído**: Los servidores están sufriendo una caída temporal. Inténtalo de nuevo en unos minutos.")
-                    elif "429" in error_str or "RESOURCE_EXHAUSTED" in error_str:
-                        st.error("❌ **Límite alcanzado**: Has agotado tu cuota de Gemini. Revisa Google AI Studio.")
-                    else:
-                        st.error(f"Error interno: {e}")
+                            for intento in range(max_reintentos):
+                                try:
+                                    response = client.models.generate_content(
+                                        model="gemini-2.5-flash",
+                                        contents=[PROMPT_MAESTRO] + docs_ia,
+                                        config=types.GenerateContentConfig(
+                                            response_mime_type="application/json",
+                                            temperature=0.2,
+                                        ),
+                                    )
+                                    aviso_estado.empty()
+                                    break
+                                except Exception as api_e:
+                                    error_str = str(api_e)
+                                    if any(c in error_str for c in ("503", "UNAVAILABLE", "429")):
+                                        if intento < max_reintentos - 1:
+                                            aviso_estado.warning(
+                                                f"⏳ Servidores de Google saturados. "
+                                                f"Reintentando en {tiempo_espera}s... "
+                                                f"(Intento {intento + 1}/{max_reintentos})"
+                                            )
+                                            time.sleep(tiempo_espera)
+                                            tiempo_espera *= 2
+                                            continue
+                                    raise api_e
+
+                            datos = extraer_json_limpio(response.text)
+                            pdf_bytes = construir_pdf_informe(datos)
+                            slug = sanitizar_nombre_archivo(datos.get("titulo_oferta", ""))
+                            nombre_pdf = f"Analisis_{datetime.now().strftime('%Y%m%d')}_{slug}.pdf"
+
+                            # Persistir en session_state para que no desaparezca al descargar
+                            st.session_state["ultimo_informe"] = {
+                                "datos": datos,
+                                "pdf_bytes": pdf_bytes,
+                                "nombre_pdf": nombre_pdf,
+                            }
+
+                        except Exception as e:
+                            error_str = str(e)
+                            if "503" in error_str or "UNAVAILABLE" in error_str:
+                                st.error(
+                                    "❌ **Google Gemini Caído**: Los servidores están sufriendo una "
+                                    "caída temporal. Inténtalo de nuevo en unos minutos."
+                                )
+                            elif "429" in error_str or "RESOURCE_EXHAUSTED" in error_str:
+                                st.error(
+                                    "❌ **Límite alcanzado**: Has agotado tu cuota de Gemini. "
+                                    "Revisa Google AI Studio."
+                                )
+                            else:
+                                st.error(f"❌ Error interno al analizar el documento: {e}")
+
+                        finally:
+                            # Limpieza garantizada de ficheros locales y remotos en Google
+                            for r in rutas:
+                                try:
+                                    if os.path.exists(r):
+                                        os.remove(r)
+                                except Exception:
+                                    pass
+                            if client:
+                                for doc in docs_ia:
+                                    try:
+                                        client.files.delete(name=doc.name)
+                                    except Exception:
+                                        pass
+
+        # Mostrar el último informe generado aunque Streamlit recargue al descargar el PDF
+        if "ultimo_informe" in st.session_state:
+            info = st.session_state["ultimo_informe"]
+            renderizar_informe_pantalla(info["datos"], info["pdf_bytes"], info["nombre_pdf"])
