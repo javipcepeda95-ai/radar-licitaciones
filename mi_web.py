@@ -179,7 +179,7 @@ MAPA_ORIGEN_AGREGADAS = {
 }
 
 FUENTES_OPCIONES = [FUENTE_ESTADO] + list(MAPA_ORIGEN_AGREGADAS.keys())
-FUENTES_DEFAULT = [FUENTE_ESTADO, FUENTE_ANDALUCIA]
+FUENTES_DEFAULT = [FUENTE_ESTADO]
 KEYWORDS_DEFAULT = [
     "Confederación", "Hidrográfica", "Canales", "energia", "nuclear", "hidrogeno",
     "eficiencia", "energetica", "energética", "cae", "biomasa", "biogas", "edar",
