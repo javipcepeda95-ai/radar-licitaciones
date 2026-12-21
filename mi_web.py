@@ -1046,6 +1046,12 @@ def _extraer_nombre_cabecera(response, fallback):
     cd = response.headers.get("Content-Disposition", "")
     m = re.search(r'filename\*?=(?:UTF-8\'\')?"?([^";\r\n]+)"?', cd, re.IGNORECASE)
     if m:
+        nombre = unquote(m.group(1).strip().strip('"').strip("'"))
+        if nombre:
+            return os.path.basename(nombre)
+    return fallback
+
+
 def descargar_documentos_licitacion(docs_seleccionados, referer_url=None):
     """
     Descarga en memoria los documentos seleccionados de una licitación.
