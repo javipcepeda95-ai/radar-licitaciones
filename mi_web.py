@@ -117,14 +117,14 @@ st.markdown(
             gap: 0px !important;
         }
 
-        [data-testid="stSidebar"] [data-testid="stRadio"] label {
+        [data-testid="stSidebar"] [data-testid="stRadio"] div[role="radiogroup"] label {
             overflow: visible !important;
             padding: 5px 0px !important;
             display: flex !important;
             align-items: center !important;
             width: 100% !important;
         }
-        [data-testid="stSidebar"] [data-testid="stRadio"] label p {
+        [data-testid="stSidebar"] [data-testid="stRadio"] div[role="radiogroup"] label p {
             font-size: 0.95rem !important;
             white-space: nowrap !important;
             margin-left: 6px !important;
@@ -162,6 +162,14 @@ FUENTE_ANDALUCIA = "🟢 Junta de Andalucía"
 FUENTE_OTRAS_CCAA = "🗺️ Resto de CC.AA. Agregadas"
 FUENTES_OPCIONES = [FUENTE_ESTADO, FUENTE_ANDALUCIA, FUENTE_OTRAS_CCAA]
 FUENTES_DEFAULT = [FUENTE_ESTADO, FUENTE_ANDALUCIA]
+KEYWORDS_DEFAULT = [
+    "Confederación", "Hidrográfica", "Canales", "energia", "nuclear", "hidrogeno",
+    "eficiencia", "energetica", "energética", "cae", "biomasa", "biogas", "edar",
+    "tratamiento", "agua", "automatizacion", "industria 4.0", "scada", "certificado",
+    "autoconsumo", "plc", "desalinizacion", "desaladora", "ciclo del agua",
+    "telecontrol", "digitalizacion industrial", "gemelo digital", "auditoria energetica",
+    "PERTE",
+]
 PROMPT_MAESTRO = """
 Actúa como un Analista Experto en Contratación Pública. Contexto: ANERPRO es empresa EPCista (ciclo del agua, MT/BT, biogás, automatización). ROLECE: I-5-2; I-6-3; I-8-1; I-9-3; J-2-3; J-3-2; J-4-3; J-5-4; K-9-1; O-4-1; P-1-1; P-2-3; P-3-3; P-5-1; Q-1-3.
 
@@ -416,6 +424,12 @@ def formatear_moneda(valor):
     else:
         if "PDF" in str(valor):
             return str(valor)
+        num = parsear_numero_espanol(valor)
+        if num is None:
+            return str(valor)
+    return f"{num:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".") + " €"
+
+
 def extraer_organismo(entry, resumen, meta_xml=None):
     """Extrae el órgano de contratación desde el XML CODICE, el resumen o los metadatos Atom."""
     meta = meta_xml or {}
@@ -1302,6 +1316,83 @@ if check_password():
                 df_total.insert(0, "Origen", "Estado (PLACE)")
             else:
                 df_total["Origen"] = df_total["Origen"].fillna("Estado (PLACE)")
+
+            total_hist = len(df_total)
+            vigentes_hist = (
+                int(df_total["Fin Plazo"].apply(fecha_esta_vigente).sum())
+                if "Fin Plazo" in df_total.columns
+                else total_hist
+            )
+
+            col_f1, col_f2, col_f3 = st.columns([2.2, 1.4, 1.2])
+            with col_f1:
+                busq = st.text_input("🔍 Filtrar por Organismo, Título o Palabras clave:")
+            with col_f2:
+                origenes_disp = sorted(df_total["Origen"].dropna().unique().tolist())
+                origen_sel = st.multiselect(
+                    "Filtrar por Origen:",
+                    options=origenes_disp,
+                    default=origenes_disp,
+                )
+            with col_f3:
+                st.write("")
+                st.write("")
+                solo_vigentes = st.checkbox("Solo en plazo", value=False)
+
+            df = df_total.copy()
+            if origen_sel:
+                df = df[df["Origen"].isin(origen_sel)]
+            else:
+                df = df.iloc[0:0]
+
+            if busq:
+                busq_norm = normalizar(busq)
+                df = df[
+                    df.apply(
+                        lambda r: busq_norm in normalizar(" ".join(r.astype(str))),
+                        axis=1,
+                    )
+                ]
+
+            if solo_vigentes and "Fin Plazo" in df.columns:
+                df = df[df["Fin Plazo"].apply(fecha_esta_vigente)]
+
+            a1, a2, a3 = st.columns(3)
+            a1.metric("Total en archivo", total_hist)
+            a2.metric("Vigentes (en plazo)", vigentes_hist)
+            a3.metric("Mostradas con filtro", len(df))
+            st.write("")
+
+            st.dataframe(df, column_config=config_tabla, hide_index=True, width="stretch")
+
+            col1, col2, _ = st.columns([1.6, 1.6, 4.8])
+            with col1:
+                buffer = io.BytesIO()
+                with pd.ExcelWriter(buffer, engine="openpyxl") as writer:
+                    df.to_excel(writer, index=False)
+                st.download_button(
+                    "📥 Descargar Excel",
+                    data=buffer.getvalue(),
+                    file_name=f"Radar_Anerpro_{datetime.now().strftime('%Y%m%d')}.xlsx",
+                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    width="stretch",
+                )
+            with col2:
+                if not st.session_state.get("confirmar_reset_historial", False):
+                    if st.button("🗑️ Reset Historial", width="stretch"):
+                        st.session_state["confirmar_reset_historial"] = True
+                        st.rerun()
+                else:
+                    if st.button("⚠️ Confirmar borrado", type="primary", width="stretch"):
+                        if os.path.exists(ARCHIVO_HISTORIAL):
+                            os.remove(ARCHIVO_HISTORIAL)
+                        st.session_state["confirmar_reset_historial"] = False
+                        st.rerun()
+                    if st.button("Cancelar", width="stretch"):
+                        st.session_state["confirmar_reset_historial"] = False
+                        st.rerun()
+        else:
+            st.info("El historial está vacío.")
 
     # ==========================================================================
     # --- VISTA 3: GENERACIÓN INFORMES ---
