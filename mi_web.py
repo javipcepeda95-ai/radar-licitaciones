@@ -761,6 +761,10 @@ def limpiar_estado_sesion_tenant():
     for k in list(st.session_state.keys()):
         if k.startswith(("kw_input_", "kw_pending_")):
             st.session_state.pop(k, None)
+
+
+def mostrar_cabecera(titulo, tipo_icono="radar"):
+    """Muestra la cabecera corporativa de cada sección con su icono SVG personalizado."""
     if tipo_icono == "lupa":
         svg_code = """<svg width="40" height="40" viewBox="0 0 24 24" fill="none" stroke="#31333F" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
             <circle cx="11" cy="11" r="8"></circle>
