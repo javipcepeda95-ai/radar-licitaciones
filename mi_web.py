@@ -7,6 +7,7 @@ import re
 import tempfile
 import time
 import unicodedata
+import xml.etree.ElementTree as ET
 from datetime import datetime
 
 import feedparser
@@ -456,8 +457,65 @@ def extraer_valor_numerico(resumen):
     return None
 
 
-def extraer_fecha_cierre(entry, texto):
+def extraer_estado_licitacion(entry, resumen, meta_xml=None):
+    """
+    Determina el estado oficial del expediente en PLACE:
+    - 'PUB': Publicada (abierta en plazo de presentación de ofertas).
+    - 'EV': Evaluación / pendiente de adjudicación.
+    - 'ADJ': Adjudicada / parcialmente adjudicada.
+    - 'RES': Resuelta / formalizada.
+    - 'ANUL': Anulada / desierta / desistida.
+    - 'PRE': Anuncio previo.
+    """
+    meta = meta_xml or {}
+    codigo_xml = (meta.get("estado_codigo") or "").strip().upper()
+    if codigo_xml:
+        return codigo_xml
+
+    # Respaldo 1: extraer desde el texto del resumen ("Estado: ...")
+    if resumen:
+        m = re.search(r"Estado\s*:\s*([^;<\n|]+)", resumen, re.I)
+        if m:
+            est_norm = normalizar(re.sub(r"<[^>]*>", "", m.group(1)).strip())
+            if est_norm in ("pub", "publicada", "en plazo") or "publicada" in est_norm:
+                return "PUB"
+            if "adj" in est_norm:
+                return "ADJ"
+            if "res" in est_norm or "formaliz" in est_norm:
+                return "RES"
+            if est_norm == "ev" or "evaluac" in est_norm or "pendiente" in est_norm:
+                return "EV"
+            if any(p in est_norm for p in ("anul", "desiert", "desist", "renunc")):
+                return "ANUL"
+            if est_norm == "pre" or "previo" in est_norm:
+                return "PRE"
+
+    # Respaldo 2: buscar el código CODICE dentro de los atributos parseados del entry
+    try:
+        m_raw = re.search(
+            r"contractfolderstatuscode['\"]?\s*:\s*['\"]([a-zA-Z_]+)['\"]",
+            str(entry),
+            re.I,
+        )
+        if m_raw:
+            return m_raw.group(1).strip().upper()
+    except Exception:
+        pass
+
+    return "DESCONOCIDO"
+
+
+def extraer_fecha_cierre(entry, texto, meta_xml=None):
     """Extrae la fecha límite de presentación de ofertas en formato DD/MM/AAAA."""
+    # Prioridad 1: fecha exacta de presentación de ofertas del XML CODICE
+    meta = meta_xml or {}
+    fecha_xml = meta.get("fecha_plazo")
+    if fecha_xml:
+        try:
+            return datetime.strptime(fecha_xml[:10], "%Y-%m-%d").strftime("%d/%m/%Y")
+        except Exception:
+            pass
+
     try:
         raw = str(entry).lower()
         m1 = re.search(r"['\"]?(?:cbc_)?enddate['\"]?\s*:\s*['\"](\d{4}-\d{2}-\d{2})", raw)
@@ -521,11 +579,60 @@ def guardar_historial(lista_ofertas):
         json.dump(lista_ofertas, f, indent=4, ensure_ascii=False)
 
 
+def extraer_metadatos_xml_feed(contenido_bytes):
+    """
+    Lee directamente el XML CODICE de PLACE para extraer con precisión:
+    - El código de estado oficial (ContractFolderStatusCode: PUB, EV, ADJ, RES, ANUL, PRE).
+    - La fecha límite real de presentación de ofertas (TenderSubmissionDeadlinePeriod/EndDate).
+    """
+    meta_por_clave = {}
+    try:
+        root = ET.fromstring(contenido_bytes)
+    except Exception:
+        return meta_por_clave
+
+    for elem in root:
+        if not elem.tag.endswith("entry"):
+            continue
+
+        entry_id = None
+        entry_link = None
+        estado_codigo = None
+        fecha_plazo = None
+
+        for child in elem:
+            tag = child.tag
+            if tag.endswith("}id") or tag == "id":
+                entry_id = (child.text or "").strip()
+            elif tag.endswith("}link") or tag == "link":
+                href = (child.attrib.get("href") or "").strip()
+                rel = child.attrib.get("rel", "alternate")
+                if href and (not entry_link or rel == "alternate"):
+                    entry_link = href
+
+        for sub in elem.iter():
+            if not estado_codigo and sub.tag.endswith("ContractFolderStatusCode") and sub.text:
+                estado_codigo = sub.text.strip().upper()
+            elif not fecha_plazo and sub.tag.endswith("TenderSubmissionDeadlinePeriod"):
+                for d in sub.iter():
+                    if d.tag.endswith("EndDate") and d.text:
+                        fecha_plazo = d.text.strip()[:10]
+                        break
+
+        info = {"estado_codigo": estado_codigo, "fecha_plazo": fecha_plazo}
+        if entry_link:
+            meta_por_clave[entry_link] = info
+        if entry_id:
+            meta_por_clave[entry_id] = info
+
+    return meta_por_clave
+
+
 def descargar_pagina_feed(session, url, timeout=20):
-    """Descarga una página del feed Atom con timeout y cabeceras estándar."""
+    """Descarga una página del feed Atom y devuelve (feed_parseado, metadatos_xml)."""
     respuesta = session.get(url, headers=HTTP_HEADERS, timeout=timeout)
     respuesta.raise_for_status()
-    return feedparser.parse(respuesta.content)
+    return feedparser.parse(respuesta.content), extraer_metadatos_xml_feed(respuesta.content)
 
 
 def extraer_json_limpio(texto_respuesta):
@@ -762,19 +869,25 @@ if check_password():
     # ==========================================================================
     if "Búsqueda" in opcion:
         mostrar_cabecera("Buscador de Licitaciones", "lupa")
-        st.write("Escáner en tiempo real de la Plataforma de Contratación del Estado (PLACE).")
+        st.write(
+            "Escáner en tiempo real de la Plataforma de Contratación del Estado (PLACE) — "
+            "solo licitaciones abiertas en plazo de presentación."
+        )
 
         config_actual = cargar_configuracion()
         default_kw_str = ", ".join(config_actual.get("keywords", KEYWORDS_DEFAULT))
         default_limite = int(config_actual.get("limite", 200000))
         default_paginas = int(config_actual.get("paginas", 15))
+        hoy = datetime.now().date()
         try:
-            default_fecha = datetime.strptime(
-                config_actual.get("fecha_minima", datetime.now().strftime("%Y-%m-%d")),
+            fecha_guardada = datetime.strptime(
+                config_actual.get("fecha_minima", hoy.strftime("%Y-%m-%d")),
                 "%Y-%m-%d",
             ).date()
+            # Si la fecha guardada ya quedó en el pasado, actualizar automáticamente a hoy
+            default_fecha = max(fecha_guardada, hoy)
         except Exception:
-            default_fecha = datetime.now().date()
+            default_fecha = hoy
 
         # 1. Cajetín de palabras clave
         col_keywords, _ = st.columns([5, 1])
@@ -851,6 +964,7 @@ if check_password():
                 url_actual = URL_FEED_BASE
                 paginas_leidas = 0
                 total_revisadas = 0
+                descartadas_estado = 0
                 descartadas_precio = 0
                 descartadas_fecha = 0
                 error_red = None
@@ -866,7 +980,7 @@ if check_password():
                             f"📡 Escaneando página {pagina + 1} de {int(paginas_a_escanear)} en PLACE..."
                         )
                         try:
-                            feed = descargar_pagina_feed(session, url_actual, timeout=20)
+                            feed, metadatos_xml = descargar_pagina_feed(session, url_actual, timeout=20)
                             if not feed.entries:
                                 break
                         except Exception as ex:
@@ -892,7 +1006,18 @@ if check_password():
                                 if not coin:
                                     continue
 
-                                f_cierre = extraer_fecha_cierre(e, res)
+                                # Filtrar estrictamente expedientes abiertos en plazo (PUB)
+                                meta_xml = (
+                                    metadatos_xml.get(link_oficial)
+                                    or metadatos_xml.get(e.get("id", ""))
+                                    or {}
+                                )
+                                estado = extraer_estado_licitacion(e, res, meta_xml)
+                                if estado != "PUB":
+                                    descartadas_estado += 1
+                                    continue
+
+                                f_cierre = extraer_fecha_cierre(e, res, meta_xml)
                                 if not fecha_esta_vigente(f_cierre, fecha_minima):
                                     descartadas_fecha += 1
                                     continue
@@ -950,11 +1075,12 @@ if check_password():
                     nuevas = [o for o in encontradas if o["Enlace Oficial"] not in vistos]
 
                     # Resumen con métricas
-                    m1, m2, m3, m4 = st.columns(4)
+                    m1, m2, m3, m4, m5 = st.columns(5)
                     m1.metric("Páginas escaneadas", f"{paginas_leidas} ({total_revisadas} ítems)")
-                    m2.metric("Nuevas detectadas", len(nuevas))
-                    m3.metric("Descartadas por importe", descartadas_precio)
-                    m4.metric("Descartadas por plazo", descartadas_fecha)
+                    m2.metric("Nuevas en plazo", len(nuevas))
+                    m3.metric("Adjudicadas / Cerradas", descartadas_estado)
+                    m4.metric("Descartadas por importe", descartadas_precio)
+                    m5.metric("Descartadas por plazo", descartadas_fecha)
                     st.write("")
 
                     if nuevas:
