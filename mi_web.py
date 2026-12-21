@@ -754,13 +754,13 @@ def limpiar_estado_sesion_tenant():
         "confirmar_reset_historial",
         "mostrar_creador_manual",
         "docs_descubiertos_cache",
+        "kws_sugeridas_ia",
     ]
     for k in claves_borrar:
         st.session_state.pop(k, None)
-
-
-def mostrar_cabecera(titulo, tipo_icono="radar"):
-    """Muestra la cabecera corporativa con icono SVG personalizado."""
+    for k in list(st.session_state.keys()):
+        if k.startswith(("kw_input_", "kw_pending_")):
+            st.session_state.pop(k, None)
     if tipo_icono == "lupa":
         svg_code = """<svg width="40" height="40" viewBox="0 0 24 24" fill="none" stroke="#31333F" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
             <circle cx="11" cy="11" r="8"></circle>
@@ -2008,6 +2008,83 @@ Devuelve ÚNICA Y EXCLUSIVAMENTE un JSON válido con esta estructura (deja vací
                 pass
 
 
+def sugerir_keywords_con_ia(perfil):
+    """
+    Genera 20-25 términos de búsqueda optimizados para PLACE y portales autonómicos
+    a partir de la descripción, objetivos estratégicos, ROLECE y experiencia de la empresa.
+    """
+    api_key = obtener_secreto("GEMINI_API_KEY")
+    if not api_key or api_key == "TU_CLAVE_API_DE_GEMINI_AQUI":
+        raise ValueError("Falta configurar una clave válida `GEMINI_API_KEY` en `.streamlit/secrets.toml`.")
+
+    nombre_emp = perfil.get("nombre_empresa", "La Empresa")
+    descripcion = perfil.get("descripcion", "")
+    objetivos = ", ".join(perfil.get("objetivos_estrategicos") or []) or "No especificados"
+    rolece = "; ".join(perfil.get("rolece") or []) or "No especificadas"
+    certs = ", ".join(perfil.get("certificaciones") or []) or "No especificadas"
+    experiencia = perfil.get("experiencia_referencia", "") or "No detallada"
+    ambito = perfil.get("ambito_geografico", "España")
+
+    prompt_kw = f"""
+Actúa como un Especialista Senior en Licitaciones Públicas en España (Plataforma de Contratación del Sector Público - PLACE y portales autonómicos).
+
+Analiza el siguiente perfil corporativo y genera entre 20 y 25 palabras clave o expresiones cortas (1 a 3 palabras máximo cada una) altamente efectivas para detectar licitaciones relevantes en títulos y resúmenes de expedientes públicos.
+
+<perfil_empresa>
+- Empresa: {nombre_emp}
+- Descripción: {descripcion}
+- Ámbito geográfico: {ambito}
+- Objetivos estratégicos: {objetivos}
+- Clasificaciones ROLECE: {rolece}
+- Certificaciones: {certs}
+- Experiencia acreditable: {experiencia}
+</perfil_empresa>
+
+REGLAS ESTRICTAS:
+1. Devuelve entre 20 y 25 términos específicos y realistas tal como aparecen redactados en expedientes públicos españoles (incluye siglas técnicas habituales del sector cuando apliquen).
+2. PROHIBIDO incluir términos demasiado genéricos que generen ruido masivo por sí solos (como "contrato", "obra", "obras", "servicio", "servicios", "suministro", "mantenimiento", "proyecto", "gestión", "España", "público", "licitacion").
+3. Evita duplicados o variantes redundantes (no repitas el mismo término con y sin tilde).
+4. Devuelve ÚNICA Y EXCLUSIVAMENTE un objeto JSON válido con esta estructura:
+{{"keywords": ["termino 1", "termino 2", "..."]}}
+"""
+
+    client = genai.Client(api_key=api_key)
+    max_reintentos = 4
+    tiempo_espera = 2
+    response = None
+
+    for intento in range(max_reintentos):
+        try:
+            response = client.models.generate_content(
+                model="gemini-2.5-flash",
+                contents=[prompt_kw],
+                config=types.GenerateContentConfig(
+                    response_mime_type="application/json",
+                    temperature=0.3,
+                ),
+            )
+            break
+        except Exception as api_e:
+            error_str = str(api_e)
+            if any(c in error_str for c in ("503", "UNAVAILABLE", "429")) and intento < max_reintentos - 1:
+                time.sleep(tiempo_espera)
+                tiempo_espera *= 2
+                continue
+            raise api_e
+
+    data = extraer_json_limpio(response.text)
+    brutas = data.get("keywords") if isinstance(data, dict) else []
+    limpias = []
+    vistas = set()
+    for item in brutas or []:
+        t = str(item).strip().strip('"').strip("'")
+        t_norm = normalizar(t)
+        if len(t_norm) >= 2 and t_norm not in vistas:
+            vistas.add(t_norm)
+            limpias.append(t)
+    return limpias[:25]
+
+
 def ejecutar_analisis_ia(tenant_id, perfil, archivos_pdf, contexto_licitacion="", metadata_extra=None):
     """Sube los PDFs a Gemini 2.5 Flash usando el prompt dinámico de la empresa, compila el PDF y lo archiva."""
     api_key = obtener_secreto("GEMINI_API_KEY")
@@ -2790,16 +2867,98 @@ if pantalla_acceso_saas():
         except Exception:
             default_fecha = hoy
 
+        kw_state_key = f"kw_input_{tenant_id}"
+        kw_pending_key = f"kw_pending_{tenant_id}"
+        if kw_pending_key in st.session_state:
+            st.session_state[kw_state_key] = st.session_state.pop(kw_pending_key)
+        elif kw_state_key not in st.session_state:
+            st.session_state[kw_state_key] = default_kw_str
+
         col_keywords, _ = st.columns([5, 1])
         with col_keywords:
-            st.markdown(
-                "<p style='font-size: 1rem; font-weight: 600; margin-bottom: 5px; "
-                "color: var(--brand-primary);'>Filtros de Búsqueda (separados por comas):</p>",
-                unsafe_allow_html=True,
-            )
+            c_kw_lbl, c_kw_ia = st.columns([3.0, 2.0])
+            with c_kw_lbl:
+                st.markdown(
+                    "<p style='font-size: 1rem; font-weight: 600; margin-top: 6px; margin-bottom: 5px; "
+                    "color: var(--brand-primary);'>Filtros de Búsqueda (separados por comas):</p>",
+                    unsafe_allow_html=True,
+                )
+            with c_kw_ia:
+                btn_sugerir_kw = st.button(
+                    "✨ Sugerir palabras clave con IA",
+                    key=f"btn_sugerir_kw_{tenant_id}",
+                    width="stretch",
+                    help="Genera 20–25 términos de contratación pública a partir de tu Perfil de Empresa.",
+                )
+
             keywords_input = st.text_area(
-                "Filtros", value=default_kw_str, height=85, label_visibility="collapsed"
+                "Filtros",
+                height=95,
+                label_visibility="collapsed",
+                key=kw_state_key,
             )
+
+            if btn_sugerir_kw:
+                with st.spinner(
+                    f"🧠 Generando 20–25 términos de licitación para {perfil_empresa.get('nombre_empresa')}..."
+                ):
+                    try:
+                        kws_gen = sugerir_keywords_con_ia(perfil_empresa)
+                        if kws_gen:
+                            st.session_state["kws_sugeridas_ia"] = kws_gen
+                        else:
+                            st.warning("⚠️ La IA no devolvió sugerencias. Completa primero tu Perfil de Empresa.")
+                    except Exception as ex:
+                        err_s = str(ex)
+                        if "503" in err_s or "UNAVAILABLE" in err_s:
+                            st.error("❌ **Google Gemini Caído**: Inténtalo en unos minutos.")
+                        elif "429" in err_s or "RESOURCE_EXHAUSTED" in err_s:
+                            st.error("❌ **Límite alcanzado**: Has agotado tu cuota de Gemini.")
+                        else:
+                            st.error(f"❌ No se pudieron sugerir palabras clave: {ex}")
+
+            sugeridas_ia = st.session_state.get("kws_sugeridas_ia") or []
+            if sugeridas_ia:
+                with st.container(border=True):
+                    st.markdown(
+                        f"**✨ {len(sugeridas_ia)} términos sugeridos para "
+                        f"{perfil_empresa.get('nombre_empresa')}** "
+                        "(desmarca los que no te interesen antes de aplicar):"
+                    )
+                    kws_elegidas = st.multiselect(
+                        "Términos sugeridos por la IA",
+                        options=sugeridas_ia,
+                        default=sugeridas_ia,
+                        label_visibility="collapsed",
+                        key=f"ms_kws_ia_{tenant_id}",
+                    )
+                    cs1, cs2, cs3 = st.columns([1.6, 1.6, 1.0])
+                    with cs1:
+                        if st.button("➕ Añadir a mis filtros", type="primary", width="stretch"):
+                            actuales = [k.strip() for k in keywords_input.split(",") if k.strip()]
+                            vistas_norm = {normalizar(k) for k in actuales}
+                            combinadas = list(actuales)
+                            nuevas_cnt = 0
+                            for k in kws_elegidas:
+                                kn = normalizar(k)
+                                if kn and kn not in vistas_norm:
+                                    vistas_norm.add(kn)
+                                    combinadas.append(k)
+                                    nuevas_cnt += 1
+                            st.session_state[kw_pending_key] = ", ".join(combinadas)
+                            st.session_state.pop("kws_sugeridas_ia", None)
+                            st.toast(f"✅ Se añadieron {nuevas_cnt} términos. Pulsa 'Guardar Filtros' si deseas fijarlos.")
+                            st.rerun()
+                    with cs2:
+                        if st.button("🔄 Sustituir mis filtros", width="stretch"):
+                            st.session_state[kw_pending_key] = ", ".join(kws_elegidas)
+                            st.session_state.pop("kws_sugeridas_ia", None)
+                            st.toast("✅ Filtros actualizados. Pulsa 'Guardar Filtros' si deseas fijarlos.")
+                            st.rerun()
+                    with cs3:
+                        if st.button("✖️ Cerrar", width="stretch"):
+                            st.session_state.pop("kws_sugeridas_ia", None)
+                            st.rerun()
 
         col_fuentes, _ = st.columns([5, 1])
         with col_fuentes:
@@ -3684,6 +3843,7 @@ if pantalla_acceso_saas():
                                     cfg_act.get("paginas", 15),
                                     cfg_act.get("fuentes", FUENTES_DEFAULT),
                                 )
+                                st.session_state.pop(f"kw_input_{tenant_id}", None)
                             st.success(
                                 "✅ ¡Perfil de empresa autocompletado con éxito! "
                                 "Revisa las pestañas anteriores para verificar los datos."
