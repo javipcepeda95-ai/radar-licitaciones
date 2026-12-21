@@ -150,18 +150,18 @@ URL_FEED_BASE = (
     "https://contrataciondelestado.es/sindicacion/sindicacion_643/"
     "licitacionesPerfilesContratanteCompleto3.atom"
 )
+URL_FEED_AGREGADAS = (
+    "https://contrataciondelestado.es/sindicacion/sindicacion_1044/"
+    "PlataformasAgregadasSinMenores.atom"
+)
 ARCHIVO_HISTORIAL = "historial_licitaciones.json"
 ARCHIVO_CONFIG = "config_busqueda.json"
 
-KEYWORDS_DEFAULT = [
-    "Confederación", "Hidrográfica", "Canales", "energia", "nuclear",
-    "hidrogeno", "eficiencia", "energetica", "energética", "cae",
-    "biomasa", "biogas", "edar", "tratamiento", "agua", "automatizacion",
-    "industria 4.0", "scada", "certificado", "autoconsumo", "plc",
-    "desalinizacion", "desaladora", "ciclo del agua", "telecontrol",
-    "digitalizacion industrial", "gemelo digital", "auditoria energetica", "PERTE",
-]
-
+FUENTE_ESTADO = "🏛️ Estado (PLACE)"
+FUENTE_ANDALUCIA = "🟢 Junta de Andalucía"
+FUENTE_OTRAS_CCAA = "🗺️ Resto de CC.AA. Agregadas"
+FUENTES_OPCIONES = [FUENTE_ESTADO, FUENTE_ANDALUCIA, FUENTE_OTRAS_CCAA]
+FUENTES_DEFAULT = [FUENTE_ESTADO, FUENTE_ANDALUCIA]
 PROMPT_MAESTRO = """
 Actúa como un Analista Experto en Contratación Pública. Contexto: ANERPRO es empresa EPCista (ciclo del agua, MT/BT, biogás, automatización). ROLECE: I-5-2; I-6-3; I-8-1; I-9-3; J-2-3; J-3-2; J-4-3; J-5-4; K-9-1; O-4-1; P-1-1; P-2-3; P-3-3; P-5-1; Q-1-3.
 
@@ -303,6 +303,7 @@ def cargar_configuracion():
         "limite": 200000,
         "fecha_minima": datetime.now().strftime("%Y-%m-%d"),
         "paginas": 15,
+        "fuentes": FUENTES_DEFAULT,
     }
     if os.path.exists(ARCHIVO_CONFIG):
         try:
@@ -311,10 +312,13 @@ def cargar_configuracion():
                 defaults.update(data)
         except Exception:
             pass
+    # Asegurar que solo queden opciones válidas en la configuración cargada
+    fuentes_validas = [f for f in defaults.get("fuentes", FUENTES_DEFAULT) if f in FUENTES_OPCIONES]
+    defaults["fuentes"] = fuentes_validas or FUENTES_DEFAULT
     return defaults
 
 
-def guardar_configuracion(keywords, limite, fecha_min, paginas):
+def guardar_configuracion(keywords, limite, fecha_min, paginas, fuentes):
     """Guarda los filtros del usuario en archivo JSON."""
     try:
         with open(ARCHIVO_CONFIG, "w", encoding="utf-8") as f:
@@ -324,6 +328,7 @@ def guardar_configuracion(keywords, limite, fecha_min, paginas):
                     "limite": int(limite),
                     "fecha_minima": fecha_min.strftime("%Y-%m-%d"),
                     "paginas": int(paginas),
+                    "fuentes": list(fuentes),
                 },
                 f,
                 indent=4,
@@ -411,14 +416,11 @@ def formatear_moneda(valor):
     else:
         if "PDF" in str(valor):
             return str(valor)
-        num = parsear_numero_espanol(valor)
-        if num is None:
-            return str(valor)
-    return f"{num:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".") + " €"
-
-
-def extraer_organismo(entry, resumen):
-    """Extrae el órgano de contratación desde el resumen o metadatos del feed Atom."""
+def extraer_organismo(entry, resumen, meta_xml=None):
+    """Extrae el órgano de contratación desde el XML CODICE, el resumen o los metadatos Atom."""
+    meta = meta_xml or {}
+    if meta.get("organismo_xml"):
+        return meta["organismo_xml"]
     try:
         m = re.search(
             r"(?:Órgano de Contratación|Organo de Contratacion)\s*:\s*(.*?)(?:;|\n|\||<|$)",
@@ -436,8 +438,11 @@ def extraer_organismo(entry, resumen):
     return "No detectado"
 
 
-def extraer_valor_numerico(resumen):
-    """Extrae el presupuesto numérico en euros desde el resumen de la licitación."""
+def extraer_valor_numerico(resumen, meta_xml=None):
+    """Extrae el presupuesto numérico en euros desde el XML CODICE o el resumen."""
+    meta = meta_xml or {}
+    if meta.get("importe_xml") is not None:
+        return meta["importe_xml"]
     if not resumen:
         return None
     try:
@@ -581,9 +586,11 @@ def guardar_historial(lista_ofertas):
 
 def extraer_metadatos_xml_feed(contenido_bytes):
     """
-    Lee directamente el XML CODICE de PLACE para extraer con precisión:
-    - El código de estado oficial (ContractFolderStatusCode: PUB, EV, ADJ, RES, ANUL, PRE).
-    - La fecha límite real de presentación de ofertas (TenderSubmissionDeadlinePeriod/EndDate).
+    Lee directamente el XML CODICE de PLACE (sindicacion_643 y sindicacion_1044) para extraer:
+    - Estado oficial (ContractFolderStatusCode: PUB, EV, ADJ, RES, ANUL, PRE).
+    - Fecha límite real de presentación de ofertas (TenderSubmissionDeadlinePeriod/EndDate).
+    - Importe oficial sin IVA / valor estimado (BudgetAmount).
+    - Órgano de contratación, entidad matriz, URL de perfil y código territorial NUTS.
     """
     meta_por_clave = {}
     try:
@@ -599,6 +606,14 @@ def extraer_metadatos_xml_feed(contenido_bytes):
         entry_link = None
         estado_codigo = None
         fecha_plazo = None
+        importe_sin_iva = None
+        importe_estimado = None
+        importe_total = None
+        organismo_xml = None
+        entidad_padre_xml = None
+        perfil_uri = None
+        subentidad_codigo = None
+        subentidad_nombre = None
 
         for child in elem:
             tag = child.tag
@@ -611,15 +626,63 @@ def extraer_metadatos_xml_feed(contenido_bytes):
                     entry_link = href
 
         for sub in elem.iter():
-            if not estado_codigo and sub.tag.endswith("ContractFolderStatusCode") and sub.text:
+            tag = sub.tag
+            if not estado_codigo and tag.endswith("ContractFolderStatusCode") and sub.text:
                 estado_codigo = sub.text.strip().upper()
-            elif not fecha_plazo and sub.tag.endswith("TenderSubmissionDeadlinePeriod"):
+            elif not fecha_plazo and tag.endswith("TenderSubmissionDeadlinePeriod"):
                 for d in sub.iter():
                     if d.tag.endswith("EndDate") and d.text:
                         fecha_plazo = d.text.strip()[:10]
                         break
+            elif tag.endswith("BudgetAmount"):
+                for b in sub:
+                    if not b.text:
+                        continue
+                    if b.tag.endswith("TaxExclusiveAmount") and importe_sin_iva is None:
+                        importe_sin_iva = parsear_numero_espanol(b.text)
+                    elif b.tag.endswith("EstimatedOverallContractAmount") and importe_estimado is None:
+                        importe_estimado = parsear_numero_espanol(b.text)
+                    elif b.tag.endswith("TotalAmount") and importe_total is None:
+                        importe_total = parsear_numero_espanol(b.text)
+            elif tag.endswith("LocatedContractingParty"):
+                for c in sub:
+                    if c.tag.endswith("BuyerProfileURIID") and c.text and not perfil_uri:
+                        perfil_uri = c.text.strip()
+                    elif c.tag.endswith("Party") and not organismo_xml:
+                        for p in c.iter():
+                            if p.tag.endswith("Name") and p.text:
+                                organismo_xml = p.text.strip()
+                                break
+                    elif c.tag.endswith("ParentLocatedParty") and not entidad_padre_xml:
+                        for p in c.iter():
+                            if p.tag.endswith("Name") and p.text:
+                                entidad_padre_xml = p.text.strip()
+                                break
+            elif not subentidad_codigo and tag.endswith("CountrySubentityCode") and sub.text:
+                subentidad_codigo = sub.text.strip().upper()
+            elif not subentidad_nombre and tag.endswith("CountrySubentity") and sub.text:
+                subentidad_nombre = sub.text.strip()
 
-        info = {"estado_codigo": estado_codigo, "fecha_plazo": fecha_plazo}
+        importe_xml = (
+            importe_sin_iva
+            if (importe_sin_iva is not None and importe_sin_iva > 0)
+            else (
+                importe_estimado
+                if (importe_estimado is not None and importe_estimado > 0)
+                else (importe_total if (importe_total is not None and importe_total > 0) else None)
+            )
+        )
+
+        info = {
+            "estado_codigo": estado_codigo,
+            "fecha_plazo": fecha_plazo,
+            "importe_xml": importe_xml,
+            "organismo_xml": organismo_xml,
+            "entidad_padre_xml": entidad_padre_xml,
+            "perfil_uri": perfil_uri,
+            "subentidad_codigo": subentidad_codigo,
+            "subentidad_nombre": subentidad_nombre,
+        }
         if entry_link:
             meta_por_clave[entry_link] = info
         if entry_id:
@@ -628,10 +691,64 @@ def extraer_metadatos_xml_feed(contenido_bytes):
     return meta_por_clave
 
 
+def detectar_origen_agregada(link_oficial, meta_xml, organismo="", resumen=""):
+    """
+    Identifica la comunidad autónoma / plataforma de origen de una licitación
+    procedente del canal oficial de plataformas agregadas (sindicacion_1044).
+    """
+    meta = meta_xml or {}
+    uris = f"{link_oficial or ''} {meta.get('perfil_uri') or ''}".lower()
+    nuts = (meta.get("subentidad_codigo") or "").upper()
+    texto_entidad = normalizar(
+        f"{meta.get('entidad_padre_xml') or ''} {meta.get('organismo_xml') or ''} "
+        f"{organismo or ''} {meta.get('subentidad_nombre') or ''}"
+    )
+    res_norm = normalizar(resumen or "")
+
+    # 1. Junta de Andalucía (URL oficial, código NUTS ES61* o mención institucional)
+    if (
+        "juntadeandalucia.es" in uris
+        or nuts.startswith("ES61")
+        or any(
+            k in texto_entidad
+            for k in ("junta de andalucia", "andalucia", "andaluza", "andaluz")
+        )
+        or "junta de andalucia" in res_norm
+    ):
+        return "Junta de Andalucía"
+
+    # 2. Resto de plataformas autonómicas agregadas en PLACE
+    if "contractaciopublica" in uris or "gencat.cat" in uris or nuts.startswith("ES51") or "catalunya" in texto_entidad or "generalitat" in texto_entidad:
+        return "Cataluña"
+    if "comunidad.madrid" in uris or "madrid.org" in uris or nuts.startswith("ES30") or "comunidad de madrid" in texto_entidad:
+        return "Comunidad de Madrid"
+    if "euskadi.eus" in uris or nuts.startswith("ES21") or "euskadi" in texto_entidad or "pais vasco" in texto_entidad:
+        return "País Vasco"
+    if "contratosdegalicia" in uris or "xunta.gal" in uris or nuts.startswith("ES11") or "xunta de galicia" in texto_entidad or "galicia" in texto_entidad:
+        return "Galicia"
+    if "navarra.es" in uris or nuts.startswith("ES22") or "navarra" in texto_entidad:
+        return "Navarra"
+    if "larioja.org" in uris or nuts.startswith("ES23") or "la rioja" in texto_entidad:
+        return "La Rioja"
+
+    return "CC.AA. Agregada"
+
+
 def descargar_pagina_feed(session, url, timeout=20):
-    """Descarga una página del feed Atom y devuelve (feed_parseado, metadatos_xml)."""
-    respuesta = session.get(url, headers=HTTP_HEADERS, timeout=timeout)
-    respuesta.raise_for_status()
+    """
+    Descarga una página del feed Atom y devuelve (feed_parseado, metadatos_xml).
+    Si el dominio principal falla puntualmente, reintenta en el dominio espejo oficial.
+    """
+    try:
+        respuesta = session.get(url, headers=HTTP_HEADERS, timeout=timeout)
+        respuesta.raise_for_status()
+    except Exception:
+        if "contrataciondelestado.es" in url:
+            url_alt = url.replace("contrataciondelestado.es", "contrataciondelsectorpublico.gob.es")
+            respuesta = session.get(url_alt, headers=HTTP_HEADERS, timeout=timeout)
+            respuesta.raise_for_status()
+        else:
+            raise
     return feedparser.parse(respuesta.content), extraer_metadatos_xml_feed(respuesta.content)
 
 
@@ -858,6 +975,7 @@ if check_password():
 
     config_tabla = {
         "Enlace Oficial": st.column_config.LinkColumn("Enlace", display_text="Ver Licitación"),
+        "Origen": st.column_config.TextColumn("Origen", width="medium"),
         "Publicado": st.column_config.TextColumn("Publicado", width="small"),
         "Fin Plazo": st.column_config.TextColumn("Fin Plazo", width="small"),
         "Importe": st.column_config.TextColumn("Importe", width="medium"),
@@ -870,7 +988,8 @@ if check_password():
     if "Búsqueda" in opcion:
         mostrar_cabecera("Buscador de Licitaciones", "lupa")
         st.write(
-            "Escáner en tiempo real de la Plataforma de Contratación del Estado (PLACE) — "
+            "Escáner en tiempo real de la Plataforma de Contratación del Estado (PLACE) "
+            "y de la Junta de Andalucía / plataformas autonómicas agregadas — "
             "solo licitaciones abiertas en plazo de presentación."
         )
 
@@ -878,6 +997,7 @@ if check_password():
         default_kw_str = ", ".join(config_actual.get("keywords", KEYWORDS_DEFAULT))
         default_limite = int(config_actual.get("limite", 200000))
         default_paginas = int(config_actual.get("paginas", 15))
+        default_fuentes = config_actual.get("fuentes", FUENTES_DEFAULT)
         hoy = datetime.now().date()
         try:
             fecha_guardada = datetime.strptime(
@@ -901,7 +1021,22 @@ if check_password():
                 "Filtros", value=default_kw_str, height=85, label_visibility="collapsed"
             )
 
-        # 2. Importe mínimo, Fecha Fin de Plazo y Profundidad de Escaneo
+        # 2. Selector de fuentes de contratación
+        col_fuentes, _ = st.columns([5, 1])
+        with col_fuentes:
+            st.markdown(
+                "<p style='font-size: 0.95rem; font-weight: 600; margin-bottom: 4px; "
+                "color: var(--anerpro-blue);'>Plataformas de contratación a analizar:</p>",
+                unsafe_allow_html=True,
+            )
+            fuentes_seleccionadas = st.multiselect(
+                "Plataformas",
+                options=FUENTES_OPCIONES,
+                default=default_fuentes,
+                label_visibility="collapsed",
+            )
+
+        # 3. Importe mínimo, Fecha Fin de Plazo y Profundidad de Escaneo
         col_imp, col_fec, col_pag, _ = st.columns([1.1, 1.1, 1.1, 1.7])
         with col_imp:
             st.markdown(
@@ -925,7 +1060,7 @@ if check_password():
         with col_pag:
             st.markdown(
                 "<p style='font-size: 0.95rem; font-weight: 600; margin-bottom: 4px; "
-                "color: var(--anerpro-blue);'>Páginas a escanear:</p>",
+                "color: var(--anerpro-blue);'>Páginas por canal:</p>",
                 unsafe_allow_html=True,
             )
             paginas_a_escanear = st.number_input(
@@ -939,7 +1074,7 @@ if check_password():
             else []
         )
 
-        # 3. Botones de acción
+        # 4. Botones de acción
         st.write("")
         col_btn_guardar, col_btn_buscar, _ = st.columns([1.4, 1.6, 3.0])
         with col_btn_guardar:
@@ -948,7 +1083,13 @@ if check_password():
             btn_buscar = st.button("🔍 Buscar Licitaciones", type="primary", width="stretch")
 
         if btn_guardar:
-            if guardar_configuracion(keywords_activas, limite_presupuesto, fecha_minima, paginas_a_escanear):
+            if guardar_configuracion(
+                keywords_activas,
+                limite_presupuesto,
+                fecha_minima,
+                paginas_a_escanear,
+                fuentes_seleccionadas,
+            ):
                 st.success("✅ ¡Filtros guardados! Se cargarán automáticamente en futuras sesiones.")
             else:
                 st.error("❌ No se pudo guardar la configuración en disco.")
@@ -956,118 +1097,161 @@ if check_password():
         if btn_buscar:
             if not keywords_activas:
                 st.warning("⚠️ Introduce al menos una palabra clave para iniciar la búsqueda.")
+            elif not fuentes_seleccionadas:
+                st.warning("⚠️ Selecciona al menos una plataforma de contratación para buscar.")
             else:
                 patrones_kw = compilar_patrones_keywords(keywords_activas)
                 encontradas = []
                 enlaces_escaneados = set()
 
-                url_actual = URL_FEED_BASE
+                incluir_estado = FUENTE_ESTADO in fuentes_seleccionadas
+                incluir_andalucia = FUENTE_ANDALUCIA in fuentes_seleccionadas
+                incluir_otras_ccaa = FUENTE_OTRAS_CCAA in fuentes_seleccionadas
+
+                canales_a_escanear = []
+                if incluir_estado:
+                    canales_a_escanear.append(("Estado (PLACE)", URL_FEED_BASE, "estado"))
+                if incluir_andalucia or incluir_otras_ccaa:
+                    etiqueta_agreg = (
+                        "Junta de Andalucía"
+                        if (incluir_andalucia and not incluir_otras_ccaa)
+                        else "Plataformas Autonómicas Agregadas"
+                    )
+                    canales_a_escanear.append((etiqueta_agreg, URL_FEED_AGREGADAS, "agregadas"))
+
                 paginas_leidas = 0
                 total_revisadas = 0
                 descartadas_estado = 0
                 descartadas_precio = 0
                 descartadas_fecha = 0
-                error_red = None
+                errores_red = []
 
+                total_pasos = max(1, len(canales_a_escanear) * int(paginas_a_escanear))
+                paso_actual = 0
                 progreso_texto = st.empty()
                 barra_progreso = st.progress(0)
 
                 with requests.Session() as session:
-                    for pagina in range(int(paginas_a_escanear)):
-                        if not url_actual:
-                            break
-                        progreso_texto.info(
-                            f"📡 Escaneando página {pagina + 1} de {int(paginas_a_escanear)} en PLACE..."
-                        )
-                        try:
-                            feed, metadatos_xml = descargar_pagina_feed(session, url_actual, timeout=20)
-                            if not feed.entries:
-                                break
-                        except Exception as ex:
-                            error_red = str(ex)
-                            break
-
-                        paginas_leidas += 1
-
-                        for e in feed.entries:
-                            total_revisadas += 1
-                            try:
-                                link_oficial = e.get("link", "")
-                                if not link_oficial or link_oficial in enlaces_escaneados:
-                                    continue
-
-                                res = e.get("summary", "")
-                                titulo = e.get("title", "Sin título")
-                                txt = normalizar(f"{titulo} {res}")
-
-                                coin = sorted(
-                                    {etiqueta for etiqueta, rx in patrones_kw if rx.search(txt)}
-                                )
-                                if not coin:
-                                    continue
-
-                                # Filtrar estrictamente expedientes abiertos en plazo (PUB)
-                                meta_xml = (
-                                    metadatos_xml.get(link_oficial)
-                                    or metadatos_xml.get(e.get("id", ""))
-                                    or {}
-                                )
-                                estado = extraer_estado_licitacion(e, res, meta_xml)
-                                if estado != "PUB":
-                                    descartadas_estado += 1
-                                    continue
-
-                                f_cierre = extraer_fecha_cierre(e, res, meta_xml)
-                                if not fecha_esta_vigente(f_cierre, fecha_minima):
-                                    descartadas_fecha += 1
-                                    continue
-
-                                val_num = extraer_valor_numerico(res)
-                                if val_num is not None and val_num < limite_presupuesto:
-                                    descartadas_precio += 1
-                                    continue
-
-                                try:
-                                    f_pub = datetime(*e.published_parsed[:3]).strftime("%d/%m/%Y")
-                                except Exception:
-                                    f_pub = datetime.now().strftime("%d/%m/%Y")
-
-                                enlaces_escaneados.add(link_oficial)
-                                encontradas.append(
-                                    {
-                                        "Publicado": f_pub,
-                                        "Organismo": extraer_organismo(e, res),
-                                        "Título": titulo,
-                                        "Importe": formatear_moneda(val_num),
-                                        "Fin Plazo": f_cierre,
-                                        "Palabras Detectadas": ", ".join(coin),
-                                        "Enlace Oficial": link_oficial,
-                                    }
-                                )
-                            except Exception:
+                    for nombre_canal, url_inicial, tipo_canal in canales_a_escanear:
+                        url_actual = url_inicial
+                        for pagina in range(int(paginas_a_escanear)):
+                            paso_actual += 1
+                            if not url_actual:
+                                barra_progreso.progress(min(1.0, paso_actual / total_pasos))
                                 continue
 
-                        url_siguiente = None
-                        if hasattr(feed, "feed") and "links" in feed.feed:
-                            for link in feed.feed.links:
-                                if link.get("rel") == "next":
-                                    url_siguiente = link.get("href")
-                                    break
-                        url_actual = url_siguiente
-                        barra_progreso.progress((pagina + 1) / int(paginas_a_escanear))
+                            progreso_texto.info(
+                                f"📡 Escaneando {nombre_canal} — página {pagina + 1} de {int(paginas_a_escanear)}..."
+                            )
+                            try:
+                                feed, metadatos_xml = descargar_pagina_feed(session, url_actual, timeout=20)
+                                if not feed.entries:
+                                    url_actual = None
+                                    barra_progreso.progress(min(1.0, paso_actual / total_pasos))
+                                    continue
+                            except Exception as ex:
+                                errores_red.append(f"{nombre_canal}: {ex}")
+                                url_actual = None
+                                barra_progreso.progress(min(1.0, paso_actual / total_pasos))
+                                continue
+
+                            paginas_leidas += 1
+
+                            for e in feed.entries:
+                                total_revisadas += 1
+                                try:
+                                    link_oficial = e.get("link", "")
+                                    if not link_oficial or link_oficial in enlaces_escaneados:
+                                        continue
+
+                                    res = e.get("summary", "")
+                                    titulo = e.get("title", "Sin título")
+                                    meta_xml = (
+                                        metadatos_xml.get(link_oficial)
+                                        or metadatos_xml.get(e.get("id", ""))
+                                        or {}
+                                    )
+                                    organismo = extraer_organismo(e, res, meta_xml)
+
+                                    # Determinar y filtrar el origen antes de computar métricas
+                                    if tipo_canal == "estado":
+                                        origen = "Estado (PLACE)"
+                                    else:
+                                        origen = detectar_origen_agregada(
+                                            link_oficial, meta_xml, organismo, res
+                                        )
+                                        if origen == "Junta de Andalucía" and not incluir_andalucia:
+                                            continue
+                                        if origen != "Junta de Andalucía" and not incluir_otras_ccaa:
+                                            continue
+
+                                    txt = normalizar(f"{titulo} {res} {organismo}")
+
+                                    coin = sorted(
+                                        {etiqueta for etiqueta, rx in patrones_kw if rx.search(txt)}
+                                    )
+                                    if not coin:
+                                        continue
+
+                                    # Filtrar estrictamente expedientes abiertos en plazo (PUB)
+                                    estado = extraer_estado_licitacion(e, res, meta_xml)
+                                    if estado != "PUB":
+                                        descartadas_estado += 1
+                                        continue
+
+                                    f_cierre = extraer_fecha_cierre(e, res, meta_xml)
+                                    if not fecha_esta_vigente(f_cierre, fecha_minima):
+                                        descartadas_fecha += 1
+                                        continue
+
+                                    val_num = extraer_valor_numerico(res, meta_xml)
+                                    if val_num is not None and val_num < limite_presupuesto:
+                                        descartadas_precio += 1
+                                        continue
+
+                                    try:
+                                        f_pub = datetime(*e.published_parsed[:3]).strftime("%d/%m/%Y")
+                                    except Exception:
+                                        f_pub = datetime.now().strftime("%d/%m/%Y")
+
+                                    enlaces_escaneados.add(link_oficial)
+                                    encontradas.append(
+                                        {
+                                            "Origen": origen,
+                                            "Publicado": f_pub,
+                                            "Organismo": organismo,
+                                            "Título": titulo,
+                                            "Importe": formatear_moneda(val_num),
+                                            "Fin Plazo": f_cierre,
+                                            "Palabras Detectadas": ", ".join(coin),
+                                            "Enlace Oficial": link_oficial,
+                                        }
+                                    )
+                                except Exception:
+                                    continue
+
+                            url_siguiente = None
+                            if hasattr(feed, "feed") and "links" in feed.feed:
+                                for link in feed.feed.links:
+                                    if link.get("rel") == "next":
+                                        url_siguiente = link.get("href")
+                                        break
+                            url_actual = url_siguiente
+                            barra_progreso.progress(min(1.0, paso_actual / total_pasos))
 
                 progreso_texto.empty()
                 barra_progreso.empty()
 
-                if error_red and paginas_leidas == 0:
+                if errores_red and paginas_leidas == 0:
                     st.error(
-                        f"❌ No se pudo conectar con la Plataforma de Contratación del Estado: {error_red}"
+                        "❌ No se pudo conectar con las plataformas seleccionadas: "
+                        + " | ".join(errores_red)
                     )
                 else:
-                    if error_red:
+                    if errores_red:
                         st.warning(
-                            f"⚠️ La conexión se interrumpió tras leer {paginas_leidas} páginas. "
-                            "Se muestran los resultados recuperados hasta ese momento."
+                            "⚠️ Incidencia parcial de conexión en algún canal: "
+                            + " | ".join(errores_red)
                         )
 
                     hist = cargar_historial()
@@ -1114,77 +1298,10 @@ if check_password():
 
         if hist:
             df_total = pd.DataFrame(list(reversed(hist)))
-
-            # Métricas rápidas del archivo
-            total_ofertas = len(df_total)
-            vigentes_mask = df_total["Fin Plazo"].apply(fecha_esta_vigente)
-            total_vigentes = int(vigentes_mask.sum())
-            importes_num = df_total["Importe"].apply(parsear_numero_espanol).dropna()
-            suma_importes = importes_num.sum() if not importes_num.empty else 0.0
-
-            k1, k2, k3 = st.columns(3)
-            k1.metric("Total en Archivo", total_ofertas)
-            k2.metric("Con plazo vigente / sin fecha", total_vigentes)
-            k3.metric("Volumen acumulado detectado", formatear_moneda(suma_importes))
-            st.write("")
-
-            col_busq, col_chk = st.columns([3.5, 1.5])
-            with col_busq:
-                busq = st.text_input("🔍 Filtrar por Organismo, Título o Palabra clave:")
-            with col_chk:
-                st.write("")
-                st.write("")
-                solo_vigentes = st.checkbox("Ocultar caducadas", value=False)
-
-            df = df_total.copy()
-            if solo_vigentes:
-                df = df[df["Fin Plazo"].apply(fecha_esta_vigente)]
-            if busq:
-                busq_norm = normalizar(busq)
-                df = df[
-                    df.apply(
-                        lambda r: busq_norm in normalizar(" ".join(r.astype(str))),
-                        axis=1,
-                    )
-                ]
-
-            st.dataframe(df, column_config=config_tabla, hide_index=True, width="stretch")
-
-            col1, col2, col3 = st.columns([1.6, 1.6, 4.8])
-            with col1:
-                buffer = io.BytesIO()
-                with pd.ExcelWriter(buffer, engine="openpyxl") as writer:
-                    df.to_excel(writer, index=False, sheet_name="Licitaciones")
-                st.download_button(
-                    "📥 Descargar Excel",
-                    data=buffer.getvalue(),
-                    file_name=f"Radar_Anerpro_{datetime.now().strftime('%Y%m%d')}.xlsx",
-                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                    width="stretch",
-                )
-
-            with col2:
-                if "confirmar_reset" not in st.session_state:
-                    st.session_state["confirmar_reset"] = False
-
-                if not st.session_state["confirmar_reset"]:
-                    if st.button("🗑️ Reset Historial", width="stretch"):
-                        st.session_state["confirmar_reset"] = True
-                        st.rerun()
-                else:
-                    c_si, c_no = st.columns(2)
-                    with c_si:
-                        if st.button("Sí, borrar", type="primary", width="stretch"):
-                            if os.path.exists(ARCHIVO_HISTORIAL):
-                                os.remove(ARCHIVO_HISTORIAL)
-                            st.session_state["confirmar_reset"] = False
-                            st.rerun()
-                    with c_no:
-                        if st.button("Cancelar", width="stretch"):
-                            st.session_state["confirmar_reset"] = False
-                            st.rerun()
-        else:
-            st.info("El historial está vacío. Ejecuta una búsqueda para empezar a guardar ofertas.")
+            if "Origen" not in df_total.columns:
+                df_total.insert(0, "Origen", "Estado (PLACE)")
+            else:
+                df_total["Origen"] = df_total["Origen"].fillna("Estado (PLACE)")
 
     # ==========================================================================
     # --- VISTA 3: GENERACIÓN INFORMES ---
