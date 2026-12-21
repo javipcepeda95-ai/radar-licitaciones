@@ -259,6 +259,12 @@ HTTP_HEADERS_DOCS = {
     "Accept-Language": "es-ES,es;q=0.9",
 }
 
+HTTP_HEADERS_HTML = {
+    "User-Agent": HTTP_HEADERS["User-Agent"],
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Accept-Language": "es-ES,es;q=0.9",
+}
+
 MAX_MB_POR_ARCHIVO = 25
 MAX_MB_TOTAL = 45
 
@@ -836,68 +842,203 @@ def clasificar_tipo_documento(tag_name, nombre=""):
     return "Documento"
 
 
+def _extraer_contexto_enlace(html_txt, pos_inicio):
+    """
+    Recupera el título real de un documento cuando el botón <a> solo dice 'Descargar'
+    (como ocurre en la Comunidad de Madrid y otros portales autonómicos), leyendo
+    el texto visible inmediatamente anterior dentro del mismo bloque HTML.
+    """
+    ventana = html_txt[max(0, pos_inicio - 700) : pos_inicio]
+    # Recortar al inicio del elemento contenedor más cercano (<li>, <tr>, encabezado, etc.)
+    cortes = [
+        m.start()
+        for m in re.finditer(
+            r"<(?:li|tr|article|section|h[1-6]|dt|dd)\b|</(?:li|tr|ul|ol|table|h[1-6])>",
+            ventana,
+            re.IGNORECASE,
+        )
+    ]
+    if cortes:
+        ventana = ventana[cortes[-1] :]
+
+    texto = re.sub(r"<script\b[^>]*>.*?</script>", " ", ventana, flags=re.IGNORECASE | re.DOTALL)
+    texto = re.sub(r"<style\b[^>]*>.*?</style>", " ", texto, flags=re.IGNORECASE | re.DOTALL)
+    texto = re.sub(r"<[^>]+>", " ", texto)
+    texto = re.sub(r"\s+", " ", html.unescape(texto)).strip(" ·-•|:")
+    # Quitar coletillas de tamaño o etiquetas residuales de otros enlaces cercanos
+    texto = re.sub(r"\b\d+(?:[.,]\d+)?\s*(?:KB|MB|GB|B)\b", "", texto, flags=re.IGNORECASE).strip(" ·-•|:")
+    return texto[-140:].strip() if texto else ""
+
+
 def descubrir_documentos_desde_enlace(url_licitacion, timeout=18):
     """
-    Plan B automático: si una licitación (ej. antigua del historial) no tiene
-    documentos guardados del XML, intenta localizar enlaces directos a PDFs o
-    servlets de PLACE desde la página web de la licitación.
+    Plan B automático: inspecciona la ficha web oficial para localizar enlaces de descarga
+    de pliegos (compatible con PLACE, Comunidad de Madrid '/media/.../download',
+    Drupal '/sites/default/files/' y portales autonómicos con botones 'Descargar').
+    Devuelve (lista_documentos, mensaje_error_o_None).
     """
     if not url_licitacion:
-        return []
+        return [], "La licitación no dispone de enlace oficial."
+
     encontrados = []
+    respaldo_zip = []
     vistos = set()
+
     try:
-        resp = requests.get(url_licitacion, headers=HTTP_HEADERS_DOCS, timeout=timeout, allow_redirects=True)
-        resp.raise_for_status()
+        resp = requests.get(
+            url_licitacion,
+            headers=HTTP_HEADERS_HTML,
+            timeout=timeout,
+            allow_redirects=True,
+        )
+        if resp.status_code >= 400:
+            return [], f"El portal devolvió HTTP {resp.status_code} al abrir la ficha."
         html_txt = resp.text or ""
-    except Exception:
-        return []
+        url_base = resp.url or url_licitacion
+    except Exception as ex:
+        return [], f"No se pudo conectar con la ficha oficial ({ex})."
 
     patron_links = re.compile(
-        r'<a\b[^>]*href=["\']([^"\']+)["\'][^>]*>(.*?)</a>',
+        r'<a\b([^>]*)href=["\']([^"\']+)["\']([^>]*)>(.*?)</a>',
         re.IGNORECASE | re.DOTALL,
     )
-    for href, texto_inner in patron_links.findall(html_txt):
-        href_limpio = html.unescape(href.strip())
-        if not href_limpio or href_limpio.startswith(("javascript:", "#", "mailto:")):
+
+    for match in patron_links.finditer(html_txt):
+        attrs = f"{match.group(1) or ''} {match.group(3) or ''}"
+        href_limpio = html.unescape((match.group(2) or "").strip())
+        texto_inner = match.group(4) or ""
+
+        if not href_limpio or href_limpio.startswith(("javascript:", "#", "mailto:", "tel:")):
             continue
-        url_abs = urljoin(url_licitacion, href_limpio)
+        url_abs = urljoin(url_base, href_limpio)
         if url_abs in vistos:
             continue
 
-        etiqueta = re.sub(r"<[^>]+>", " ", texto_inner or "")
-        etiqueta = re.sub(r"\s+", " ", html.unescape(etiqueta)).strip()
         url_low = url_abs.lower()
-        etiq_norm = normalizar(etiqueta)
+        # Descartar recursos técnicos, fichas de impresión o metadatos no-pliego
+        if url_low.endswith((".xml", ".xsd", ".xsl", ".css", ".js", ".png", ".jpg", ".jpeg", ".svg", ".ico")):
+            continue
+        if "/print/pdf/node/" in url_low:
+            continue
+
+        etiqueta = re.sub(r"<[^>]+>", " ", texto_inner)
+        etiqueta = re.sub(r"\s+", " ", html.unescape(etiqueta)).strip()
+        etiq_sin_peso = re.sub(
+            r"\b\d+(?:[.,]\d+)?\s*(?:KB|MB|GB|B)\b", "", etiqueta, flags=re.IGNORECASE
+        ).strip()
+
+        m_title = re.search(r'(?:title|aria-label)=["\']([^"\']+)["\']', attrs, re.IGNORECASE)
+        attr_title = html.unescape(m_title.group(1).strip()) if m_title else ""
+        tiene_attr_download = bool(re.search(r"\bdownload\b", attrs, re.IGNORECASE))
+
+        etiq_norm = normalizar(etiq_sin_peso)
+        es_boton_generico = (
+            not etiq_norm
+            or etiq_norm in ("descargar", "descarga", "ver", "abrir", "pdf", "documento", "archivo", "fichero")
+            or etiq_norm.startswith("descargar ")
+        )
+
+        contexto = _extraer_contexto_enlace(html_txt, match.start()) if es_boton_generico else ""
+        texto_combinado = normalizar(f"{etiq_sin_peso} {attr_title} {contexto}")
+
+        # Detección de enlaces directos de descarga en PLACE, Madrid y otros portales
+        es_madrid_media = bool(re.search(r"/media/\d+/download(?:\b|/|\?)", url_low))
+        es_madrid_zip = "/generate-zip/" in url_low
+        es_place_doc = ("getdocumentbyidservlet" in url_low) or ("docacccmpnt" in url_low)
+        es_archivo_directo = bool(re.search(r"\.(?:pdf|zip)(?:\?|$)", url_low)) or (
+            "/sites/default/files/" in url_low and not url_low.endswith((".html", ".htm"))
+        )
+        es_url_descarga_generica = any(
+            k in url_low
+            for k in (
+                "/download",
+                "descarga",
+                "descargardocumento",
+                "verdocumento",
+                "obtenerdocumento",
+                "documento",
+                "fichero",
+                "archivo",
+                "adjunto",
+            )
+        )
+        tiene_pista_pliego = any(
+            k in texto_combinado
+            for k in (
+                "pcap",
+                "ppt",
+                "pliego",
+                "anexo",
+                "cuadro de caracteristicas",
+                "memoria",
+                "presupuesto",
+                "modelo",
+                "proposicion",
+                "rectificado",
+                "condiciones",
+                "resolucion",
+                "anuncio",
+            )
+        )
+
+        if es_madrid_zip:
+            vistos.add(url_abs)
+            nombre_zip = contexto or etiq_sin_peso or "Todos los archivos (ZIP)"
+            respaldo_zip.append(
+                {
+                    "tipo": "Anexo / Adicional",
+                    "nombre": f"{nombre_zip[:100]} (ZIP)",
+                    "url": url_abs,
+                    "mime": "application/zip",
+                }
+            )
+            continue
 
         es_doc_directo = (
-            "getdocumentbyidservlet" in url_low
-            or "docacccmpnt" in url_low
-            or url_low.endswith((".pdf", ".zip"))
-            or (
-                any(k in etiq_norm for k in ("pcap", "ppt", "pliego", "anexo", "cuadro de caracteristicas", "memoria"))
-                and any(k in url_low for k in ("document", "descarga", "download", "archivo", "fichero", "pdf"))
-            )
+            es_place_doc
+            or es_madrid_media
+            or es_archivo_directo
+            or (tiene_attr_download and (tiene_pista_pliego or es_url_descarga_generica))
+            or (es_url_descarga_generica and (tiene_pista_pliego or "descargar" in etiq_norm))
         )
         if not es_doc_directo:
             continue
-        if url_low.endswith((".xml", ".xsd", ".xsl")):
+
+        # Evitar enlaces genéricos de pie de página (guías, accesibilidad, cookies)
+        if any(
+            ruido in texto_combinado
+            for ruido in ("accesibilidad", "aviso legal", "politica de privacidad", "cookies", "manual de usuario")
+        ):
             continue
 
         vistos.add(url_abs)
-        nombre = etiqueta if (etiqueta and len(etiqueta) > 2) else unquote(url_abs.split("/")[-1].split("?")[0] or "Pliego")
+
+        # Elegir el nombre más descriptivo disponible para el usuario y para Gemini
+        if not es_boton_generico and len(etiq_sin_peso) > 2:
+            nombre = etiq_sin_peso
+        elif contexto and len(contexto) > 2:
+            nombre = contexto
+        elif attr_title and normalizar(attr_title) not in ("descargar", "descarga", "abrir en nueva ventana"):
+            nombre = attr_title
+        else:
+            nombre = unquote(url_abs.split("/")[-1].split("?")[0] or "Pliego")
+
         encontrados.append(
             {
                 "tipo": clasificar_tipo_documento("", f"{nombre} {url_abs}"),
-                "nombre": nombre[:120],
+                "nombre": nombre[:130],
                 "url": url_abs,
                 "mime": "",
             }
         )
 
+    # Si no se hallaron archivos individuales pero sí enlaces ZIP globales (ej. "Descargar todos los archivos"), usarlos
+    if not encontrados and respaldo_zip:
+        encontrados = respaldo_zip
+
     orden_tipos = {"PCAP": 0, "PPT": 1, "Anexo / Adicional": 2, "Documento": 3}
     encontrados.sort(key=lambda x: orden_tipos.get(x["tipo"], 9))
-    return encontrados
+    return encontrados, None
 
 
 def _extraer_nombre_cabecera(response, fallback):
@@ -905,11 +1046,7 @@ def _extraer_nombre_cabecera(response, fallback):
     cd = response.headers.get("Content-Disposition", "")
     m = re.search(r'filename\*?=(?:UTF-8\'\')?"?([^";\r\n]+)"?', cd, re.IGNORECASE)
     if m:
-        return unquote(m.group(1).strip())
-    return fallback
-
-
-def descargar_documentos_licitacion(docs_seleccionados):
+def descargar_documentos_licitacion(docs_seleccionados, referer_url=None):
     """
     Descarga en memoria los documentos seleccionados de una licitación.
     - Detecta PDFs reales por firma binaria (%PDF) aunque la URL no termine en .pdf.
@@ -922,6 +1059,10 @@ def descargar_documentos_licitacion(docs_seleccionados):
     bytes_acumulados = 0
     max_por_archivo = MAX_MB_POR_ARCHIVO * 1024 * 1024
     max_total = MAX_MB_TOTAL * 1024 * 1024
+
+    headers_req = dict(HTTP_HEADERS_DOCS)
+    if referer_url:
+        headers_req["Referer"] = referer_url
 
     with requests.Session() as session:
         for idx, doc in enumerate(docs_seleccionados, start=1):
@@ -940,7 +1081,7 @@ def descargar_documentos_licitacion(docs_seleccionados):
             try:
                 resp = session.get(
                     url,
-                    headers=HTTP_HEADERS_DOCS,
+                    headers=headers_req,
                     timeout=25,
                     allow_redirects=True,
                     stream=True,
@@ -1214,7 +1355,7 @@ def renderizar_panel_analisis_rapido(ofertas_lista, key_prefix):
                 width="stretch",
             ):
                 with st.spinner("Inspeccionando la ficha oficial en busca de enlaces a pliegos..."):
-                    docs_web = descubrir_documentos_desde_enlace(enlace)
+                    docs_web, err_web = descubrir_documentos_desde_enlace(enlace)
                     cache_docs[enlace] = docs_web
                     if docs_web:
                         oferta["Documentos"] = docs_web
@@ -1229,10 +1370,14 @@ def renderizar_panel_analisis_rapido(ofertas_lista, key_prefix):
                             guardar_historial(hist_actual)
                         st.success(f"✅ Se detectaron {len(docs_web)} documentos en la ficha oficial.")
                         st.rerun()
+                    elif err_web:
+                        st.warning(
+                            f"⚠️ {err_web} Puedes abrir la ficha oficial arriba y adjuntar los PDFs abajo."
+                        )
                     else:
                         st.warning(
                             "No se detectaron enlaces directos descargables en esa ficha "
-                            "(algunos portales autonómicos requieren descarga manual). "
+                            "(algunos portales cargan los documentos mediante JavaScript o sesión). "
                             "Puedes abrir la ficha oficial arriba y adjuntar los PDFs abajo."
                         )
 
@@ -1242,9 +1387,12 @@ def renderizar_panel_analisis_rapido(ofertas_lista, key_prefix):
         for j, d in enumerate(docs_disponibles):
             tipo = d.get("tipo", "Documento")
             nombre = d.get("nombre", f"Documento {j + 1}")
-            # Marcar por defecto PCAP, PPT y los primeros anexos (evitando marcar planos masivos por defecto)
-            es_plano = "plano" in normalizar(nombre)
-            marcado_def = (tipo in ("PCAP", "PPT")) or (not es_plano and j < 4)
+            nombre_norm = normalizar(nombre)
+            # Marcar por defecto PCAP, PPT y anexos relevantes (evitando planos y modelos Word/Excel por defecto)
+            es_secundario = any(
+                k in nombre_norm for k in ("plano", "modelo proposicion", "proposicion economica", "anuncio", "acta")
+            )
+            marcado_def = (tipo in ("PCAP", "PPT")) or (not es_secundario and j < 4)
             chk = st.checkbox(
                 f"[{tipo}] {nombre}",
                 value=marcado_def,
@@ -1285,7 +1433,9 @@ def renderizar_panel_analisis_rapido(ofertas_lista, key_prefix):
 
             if docs_marcados:
                 with st.spinner(f"📥 Descargando {len(docs_marcados)} documento(s) oficial(es)..."):
-                    pdfs_auto, avisos_descarga = descargar_documentos_licitacion(docs_marcados)
+                    pdfs_auto, avisos_descarga = descargar_documentos_licitacion(
+                        docs_marcados, referer_url=enlace
+                    )
                     archivos_para_ia.extend(pdfs_auto)
 
             if pdfs_extra:
