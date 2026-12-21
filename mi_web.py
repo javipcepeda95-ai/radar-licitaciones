@@ -189,27 +189,56 @@ KEYWORDS_DEFAULT = [
     "PERTE",
 ]
 PROMPT_MAESTRO = """
-Actúa como un Analista Experto en Contratación Pública. Contexto: ANERPRO es empresa EPCista (ciclo del agua, MT/BT, biogás, automatización). ROLECE: I-5-2; I-6-3; I-8-1; I-9-3; J-2-3; J-3-2; J-4-3; J-5-4; K-9-1; O-4-1; P-1-1; P-2-3; P-3-3; P-5-1; Q-1-3.
+Actúa como un Analista Experto en Contratación Pública en España.
 
-ANALIZA los pliegos adjuntos y DEVUELVE ÚNICA Y EXCLUSIVAMENTE UN OBJETO JSON VÁLIDO con la siguiente estructura (sin texto extra ni bloques Markdown):
+CONTEXTO DE LA EMPRESA (ANERPRO):
+Somos una empresa EPCista, instaladora y de Servicios que trabaja en la industria y el sector terciario. Suministramos y montamos equipos a presión, instalaciones térmicas, ciclo del agua, MT/BT, y tenemos un equipo de automatización (Industria 4.0).
+Nuestros objetivos estratégicos de Nuevo Negocio son: Tratamiento de Aguas (Control/Automatización), Centrales Hidráulicas, Biogás/Biometano, Hidrógeno, Energía Nuclear, Eficiencia Energética (CAE), naval, y Operación y Mantenimiento.
+
+NUESTRAS CLASIFICACIONES ROLECE VIGENTES SON:
+I-5-2; I-6-3; I-8-1; I-9-3; J-2-3; J-3-2; J-4-3; J-5-4; K-9-1; O-1-1; O-4-1; P-1-4; P-2-5; P-3-4; P-5-1; Q-1-4.
+
+TAREAS A REALIZAR:
+Lee con extrema atención los pliegos adjuntos (PCAP, PPT, Cuadro de Características, etc.) y genera el contenido para el "INFORME DE VIABILIDAD" dirigido a la Dirección de ANERPRO.
+
+REGLAS ESTRICTAS:
+1. Tono estrictamente corporativo, técnico y profesional. Sin saludos, introducciones ni despedidas.
+2. En el apartado 1 (DATOS INICIALES), para CADA dato añade obligatoriamente entre paréntesis el documento y la página exacta de donde lo has extraído (Ej: PCAP - Pág 14). Si un dato no figura en los documentos adjuntos, indícalo explícitamente.
+3. En el apartado 1.6 (Clasificación o Solvencia), cruza exactamente las clasificaciones exigidas con nuestro listado ROLECE vigente indicando claramente "¿Cumplimos?: SÍ" o "¿Cumplimos?: NO". Si NO cumplimos o no exigen clasificación, detalla los requisitos exactos de Solvencia Económica y Técnica alternativos que piden los pliegos.
+4. En el apartado 2 (RESUMEN TÉCNICO EJECUTIVO), redacta en párrafos claros, directos y técnicos (extensión máxima equivalente a 1 página) los aspectos técnicos más importantes, poniendo especial atención en los alcances físicos y tecnológicos solicitados.
+5. En el apartado 3 (ANÁLISIS DE NEGOCIO Y VIABILIDAD), incluye:
+   - Desglose del presupuesto estimado en: Instalaciones, Obra Civil y Servicios/Mantenimiento (si los pliegos no detallan alguna parte, indícalo expresamente).
+   - Pros y Contras: ventajas competitivas y riesgos reales (ej. penalizaciones abusivas, plazos ajustados, garantías, subcontratación).
+   - Encaje Estratégico: valoración numérica del 1 al 10 ("X/10") basada en los objetivos estratégicos de ANERPRO y justificación ejecutiva.
+
+DEVUELVE ÚNICA Y EXCLUSIVAMENTE UN OBJETO JSON VÁLIDO con esta estructura exacta (sin texto adicional ni bloques Markdown):
 
 {
-  "titulo_oferta": "Nombre exacto del proyecto",
+  "titulo_oferta": "Nombre exacto del expediente o proyecto",
   "datos_iniciales": [
-    {"concepto": "Ubicación", "detalle": "Localidad y provincia"},
-    {"concepto": "Expediente", "detalle": "Entidad y número"},
-    {"concepto": "Visita", "detalle": "¿Obligatoria? Fecha y lugar"},
-    {"concepto": "Plazos", "detalle": "Ejecución"},
-    {"concepto": "Presupuesto", "detalle": "Importe sin IVA"},
-    {"concepto": "Solvencia", "detalle": "¿Cumplimos ROLECE? Si no, solvencia alternativa"},
-    {"concepto": "Medios", "detalle": "Personal y material mínimo"},
-    {"concepto": "Adjudicación", "detalle": "Criterios en %"}
+    {"concepto": "1.1 Ubicación", "detalle": "Localidad y provincia (Documento - Pág X)"},
+    {"concepto": "1.2 Expediente", "detalle": "Entidad licitante y número de expediente (Documento - Pág X)"},
+    {"concepto": "1.3 Visita", "detalle": "¿Se requiere visita obligatoria? Lugar y fecha límite si la hay (Documento - Pág X)"},
+    {"concepto": "1.4 Plazos", "detalle": "Fecha y hora límite de entrega de la oferta. Plazo de ejecución de la obra/servicio (Documento - Pág X)"},
+    {"concepto": "1.5 Presupuesto", "detalle": "Importe de licitación - Base Imponible sin IVA (Documento - Pág X)"},
+    {"concepto": "1.6 Clasificación o Solvencia", "detalle": "Clasificaciones exigidas, cruce con ROLECE vigente (¿Cumplimos? SÍ/NO) y requisitos exactos de Solvencia Económica y Técnica alternativos (Documento - Pág X)"},
+    {"concepto": "1.7 Medios exigidos", "detalle": "Resumen de medios materiales y personales mínimos exigidos para la adscripción al contrato (Documento - Pág X)"},
+    {"concepto": "1.8 Criterios de Adjudicación", "detalle": "Desglose en % o puntos: Fórmula económica, Memoria técnica sujeta a juicio de valor, Mejoras, etc. (Documento - Pág X)"}
   ],
-  "alcance": ["Punto clave 1", "Punto clave 2", "Punto clave 3..."],
-  "pros": ["Ventaja 1", "Ventaja 2..."],
-  "contras": ["Riesgo o penalización 1", "Riesgo 2..."],
-  "valoracion_puntuacion": "Nota/10",
-  "valoracion_texto": "Justificación ejecutiva."
+  "resumen_tecnico": [
+    "Párrafo 1: descripción clara y técnica del objeto y alcance físico principal...",
+    "Párrafo 2: sistemas, equipos, instalaciones, control/automatización y requerimientos tecnológicos...",
+    "Párrafo 3: condicionantes clave de ejecución, normativa, puesta en marcha o mantenimiento..."
+  ],
+  "desglose_presupuesto": [
+    {"partida": "Instalaciones", "detalle": "Importe/porcentaje estimado según pliegos (Documento - Pág X) o 'No desglosado en los pliegos'"},
+    {"partida": "Obra Civil", "detalle": "Importe/porcentaje estimado según pliegos (Documento - Pág X) o 'No desglosado en los pliegos'"},
+    {"partida": "Servicios / Mantenimiento", "detalle": "Importe/porcentaje estimado según pliegos (Documento - Pág X) o 'No desglosado en los pliegos'"}
+  ],
+  "pros": ["Ventaja 1...", "Ventaja 2..."],
+  "contras": ["Riesgo o penalización 1...", "Riesgo 2..."],
+  "valoracion_puntuacion": "X/10",
+  "valoracion_texto": "Justificación ejecutiva del encaje estratégico con los objetivos de ANERPRO."
 }
 """
 
@@ -846,6 +875,35 @@ def sanitizar_nombre_archivo(texto, max_len=45):
     return (base[:max_len] or "Licitacion").strip("_")
 
 
+def normalizar_parrafos_resumen(datos):
+    """Devuelve el resumen técnico ejecutivo como lista limpia de párrafos."""
+    raw = datos.get("resumen_tecnico")
+    if isinstance(raw, list) and raw:
+        return [str(p).strip() for p in raw if str(p).strip()]
+    if isinstance(raw, str) and raw.strip():
+        return [p.strip() for p in re.split(r"\n+", raw) if p.strip()]
+    # Compatibilidad con informes previos que usaban 'alcance'
+    return [str(i).strip() for i in datos.get("alcance", []) if str(i).strip()]
+
+
+def normalizar_desglose_presupuesto(datos):
+    """Normaliza el desglose presupuestario a una lista de pares (partida, detalle)."""
+    raw = datos.get("desglose_presupuesto", [])
+    filas = []
+    if isinstance(raw, list):
+        for item in raw:
+            if isinstance(item, dict):
+                filas.append((str(item.get("partida", "")), str(item.get("detalle", ""))))
+            elif str(item).strip():
+                filas.append(("Partida", str(item).strip()))
+    elif isinstance(raw, dict):
+        for k, v in raw.items():
+            filas.append((str(k), str(v)))
+    elif isinstance(raw, str) and raw.strip():
+        filas.append(("Desglose", raw.strip()))
+    return filas
+
+
 def construir_pdf_informe(datos):
     """Genera el PDF corporativo escapando correctamente HTML/XML para evitar fallos en xhtml2pdf."""
     esc = lambda s: html.escape(str(s or ""))
@@ -855,7 +913,30 @@ def construir_pdf_informe(datos):
         f"<td>{esc(fila.get('detalle', ''))}</td></tr>\n"
         for fila in datos.get("datos_iniciales", [])
     )
-    html_alcance = "".join(f"<li>{esc(i)}</li>" for i in datos.get("alcance", []))
+    parrafos_tecnicos = normalizar_parrafos_resumen(datos)
+    html_resumen_tecnico = "".join(
+        f'<p class="parrafo-tecnico">{esc(p)}</p>\n' for p in parrafos_tecnicos
+    )
+
+    filas_desglose = normalizar_desglose_presupuesto(datos)
+    if filas_desglose:
+        html_filas_desglose = "".join(
+            f"<tr><td><strong>{esc(partida)}</strong></td><td>{esc(detalle)}</td></tr>\n"
+            for partida, detalle in filas_desglose
+        )
+        html_desglose = f"""
+        <div class="subseccion">3.1 Desglose del Presupuesto Estimado</div>
+        <table>
+            <tr><th width="28%">PARTIDA</th><th>ESTIMACIÓN / DETALLE</th></tr>
+            {html_filas_desglose}
+        </table>
+        """
+    else:
+        html_desglose = (
+            '<div class="subseccion">3.1 Desglose del Presupuesto Estimado</div>'
+            '<p class="texto-justificado">Los pliegos no detallan desglose por partidas.</p>'
+        )
+
     html_pros = "".join(f"<li>{esc(i)}</li>" for i in datos.get("pros", []))
     html_contras = "".join(f"<li>{esc(i)}</li>" for i in datos.get("contras", []))
 
@@ -870,8 +951,8 @@ def construir_pdf_informe(datos):
     <style>
         @page {{
             size: A4;
-            margin-top: 3.5cm;
-            margin-bottom: 2.5cm;
+            margin-top: 3.2cm;
+            margin-bottom: 2.3cm;
             margin-left: 1.5cm;
             margin-right: 1.5cm;
 
@@ -892,55 +973,63 @@ def construir_pdf_informe(datos):
             }}
         }}
 
-        body {{ font-family: "Aptos", Helvetica, Arial, sans-serif; font-size: 12pt; color: #333333; }}
+        body {{ font-family: "Aptos", Helvetica, Arial, sans-serif; font-size: 11pt; color: #333333; }}
         #header_content {{ text-align: right; }}
-        #footer_content {{ text-align: right; font-size: 10pt; color: #888888; }}
+        #footer_content {{ text-align: right; font-size: 9.5pt; color: #888888; }}
 
         .titulo-principal {{
-            text-align: center; color: #002C5F; font-size: 16pt; font-weight: bold;
-            border-bottom: 1.5pt solid #002C5F; padding-bottom: 4pt; margin-bottom: 20pt;
+            text-align: center; color: #002C5F; font-size: 15pt; font-weight: bold;
+            border-bottom: 1.5pt solid #002C5F; padding-bottom: 5pt; margin-bottom: 16pt;
             text-transform: uppercase;
         }}
         .seccion {{
-            background-color: #F0F4F8; color: #002C5F; padding: 4pt 8pt; font-size: 13pt;
-            font-weight: bold; border-left: 3px solid #002C5F; margin-top: 15pt;
-            margin-bottom: 10pt; text-transform: uppercase;
+            background-color: #F0F4F8; color: #002C5F; padding: 5pt 8pt; font-size: 12.5pt;
+            font-weight: bold; border-left: 3px solid #002C5F; margin-top: 14pt;
+            margin-bottom: 8pt; text-transform: uppercase;
         }}
-        table {{ width: 100%; border-collapse: collapse; margin-bottom: 15pt; }}
-        th {{ background-color: #002C5F; color: white; padding: 6pt 8pt; text-align: left; font-size: 12pt; }}
-        td {{ padding: 6pt 8pt; border-bottom: 1pt solid #DDDDDD; font-size: 12pt; vertical-align: top; }}
+        .subseccion {{
+            color: #002C5F; font-size: 11.5pt; font-weight: bold;
+            margin-top: 10pt; margin-bottom: 6pt;
+        }}
+        table {{ width: 100%; border-collapse: collapse; margin-bottom: 12pt; }}
+        th {{ background-color: #002C5F; color: white; padding: 6pt 8pt; text-align: left; font-size: 10.5pt; }}
+        td {{ padding: 6pt 8pt; border-bottom: 1pt solid #DDDDDD; font-size: 10.5pt; vertical-align: top; line-height: 1.35; }}
         tr:nth-child(even) {{ background-color: #FBFBFB; }}
-        ul {{ margin-top: 5pt; margin-bottom: 15pt; padding-left: 18pt; }}
-        li {{ margin-bottom: 5pt; text-align: justify; line-height: 1.4; }}
-        .nota {{ font-size: 14pt; font-weight: bold; color: #002C5F; margin-bottom: 5pt; }}
-        .pros {{ color: #006600; font-weight: bold; margin-bottom: 3pt; font-size: 12pt; }}
-        .contras {{ color: #990000; font-weight: bold; margin-bottom: 3pt; margin-top: 10pt; font-size: 12pt; }}
-        .texto-justificado {{ text-align: justify; line-height: 1.4; }}
+        ul {{ margin-top: 4pt; margin-bottom: 12pt; padding-left: 18pt; }}
+        li {{ margin-bottom: 4pt; text-align: justify; line-height: 1.4; }}
+        .parrafo-tecnico {{ text-align: justify; line-height: 1.45; margin-top: 0pt; margin-bottom: 8pt; }}
+        .nota {{ font-size: 13pt; font-weight: bold; color: #002C5F; margin-bottom: 5pt; }}
+        .pros {{ color: #006600; font-weight: bold; margin-bottom: 3pt; font-size: 11pt; }}
+        .contras {{ color: #990000; font-weight: bold; margin-bottom: 3pt; margin-top: 8pt; font-size: 11pt; }}
+        .texto-justificado {{ text-align: justify; line-height: 1.45; }}
     </style>
     </head>
     <body>
         <div id="header_content">{etiqueta_logo}</div>
         <div id="footer_content">Página <pdf:pagenumber> de <pdf:pagecount></div>
 
-        <div class="titulo-principal">ANÁLISIS DE OFERTA: {esc(datos.get('titulo_oferta', ''))}</div>
+        <div class="titulo-principal">INFORME DE VIABILIDAD - {esc(datos.get('titulo_oferta', ''))}</div>
 
         <div class="seccion">1. DATOS INICIALES</div>
         <table>
-            <tr><th width="22%">CONCEPTO</th><th>DETALLE</th></tr>
+            <tr><th width="26%">CONCEPTO</th><th>DETALLE (CON REFERENCIA DOCUMENTO / PÁGINA)</th></tr>
             {html_filas_tabla}
         </table>
 
-        <div class="seccion">2. ALCANCE</div>
-        <ul>{html_alcance}</ul>
+        <div class="seccion">2. RESUMEN TÉCNICO EJECUTIVO</div>
+        {html_resumen_tecnico}
 
-        <div class="seccion">3. ANÁLISIS DE VIABILIDAD</div>
+        <div class="seccion">3. ANÁLISIS DE NEGOCIO Y VIABILIDAD</div>
+        {html_desglose}
+
+        <div class="subseccion">3.2 Pros y Contras</div>
         <div class="pros">VENTAJAS (PROS):</div>
         <ul>{html_pros}</ul>
         <div class="contras">RIESGOS Y PENALIZACIONES (CONTRAS):</div>
         <ul>{html_contras}</ul>
 
-        <div class="seccion">4. VALORACIÓN</div>
-        <div class="nota">PUNTUACIÓN: {esc(datos.get('valoracion_puntuacion', ''))}</div>
+        <div class="subseccion">3.3 Encaje Estratégico</div>
+        <div class="nota">VALORACIÓN ESTRATÉGICA: {esc(datos.get('valoracion_puntuacion', ''))}</div>
         <div class="texto-justificado">{esc(datos.get('valoracion_texto', ''))}</div>
     </body>
     </html>
@@ -954,62 +1043,71 @@ def construir_pdf_informe(datos):
 
 
 def renderizar_informe_pantalla(datos, pdf_bytes, nombre_pdf):
-    """Dibuja el informe analítico en Streamlit y muestra el botón de descarga persistente."""
+    """Dibuja el informe de viabilidad en Streamlit y muestra el botón de descarga persistente."""
     st.markdown("---")
     st.markdown(
         f"<h2 style='text-align: center; color: var(--anerpro-blue);'>"
-        f"{html.escape(datos.get('titulo_oferta', 'Análisis de Licitación'))}</h2>",
+        f"INFORME DE VIABILIDAD - {html.escape(datos.get('titulo_oferta', 'Licitación'))}</h2>",
         unsafe_allow_html=True,
     )
 
-    col_datos, col_alcance = st.columns([1, 1])
-
-    with col_datos:
-        st.markdown(
-            "<h4 style='color: var(--anerpro-blue); margin-bottom: 10px;'>📋 Datos Iniciales</h4>",
-            unsafe_allow_html=True,
-        )
-        df_datos = pd.DataFrame(datos.get("datos_iniciales", []))
-        if not df_datos.empty and {"concepto", "detalle"}.issubset(df_datos.columns):
-            df_mostrar = df_datos[["concepto", "detalle"]].copy()
-            df_mostrar.columns = ["Concepto", "Detalle"]
-            st.dataframe(df_mostrar, hide_index=True, width="stretch")
-
-    with col_alcance:
-        st.markdown(
-            "<h4 style='color: var(--anerpro-blue); margin-bottom: 10px;'>🎯 Alcance</h4>",
-            unsafe_allow_html=True,
-        )
-        for item in datos.get("alcance", []):
-            st.markdown(f"- {item}")
-
+    # 1. Datos Iniciales
     st.markdown(
-        "<h4 style='color: var(--anerpro-blue); margin-top: 20px;'>⚖️ Análisis de Viabilidad</h4>",
+        "<h4 style='color: var(--anerpro-blue); margin-top: 15px; margin-bottom: 10px;'>"
+        "1. Datos Iniciales</h4>",
         unsafe_allow_html=True,
     )
+    df_datos = pd.DataFrame(datos.get("datos_iniciales", []))
+    if not df_datos.empty and {"concepto", "detalle"}.issubset(df_datos.columns):
+        df_mostrar = df_datos[["concepto", "detalle"]].copy()
+        df_mostrar.columns = ["Concepto", "Detalle (Documento - Página)"]
+        st.dataframe(df_mostrar, hide_index=True, width="stretch")
+
+    # 2. Resumen Técnico Ejecutivo
+    st.markdown(
+        "<h4 style='color: var(--anerpro-blue); margin-top: 20px; margin-bottom: 10px;'>"
+        "2. Resumen Técnico Ejecutivo</h4>",
+        unsafe_allow_html=True,
+    )
+    for parrafo in normalizar_parrafos_resumen(datos):
+        st.markdown(parrafo)
+
+    # 3. Análisis de Negocio y Viabilidad
+    st.markdown(
+        "<h4 style='color: var(--anerpro-blue); margin-top: 20px; margin-bottom: 10px;'>"
+        "3. Análisis de Negocio y Viabilidad</h4>",
+        unsafe_allow_html=True,
+    )
+
+    filas_desglose = normalizar_desglose_presupuesto(datos)
+    if filas_desglose:
+        st.markdown("**📊 Desglose del Presupuesto Estimado:**")
+        df_desglose = pd.DataFrame(filas_desglose, columns=["Partida", "Estimación / Detalle"])
+        st.dataframe(df_desglose, hide_index=True, width="stretch")
+
     col_pros, col_contras = st.columns(2)
     with col_pros:
         st.markdown("**🟢 VENTAJAS (PROS):**")
         for item in datos.get("pros", []):
             st.markdown(f"- {item}")
     with col_contras:
-        st.markdown("**🔴 RIESGOS (CONTRAS):**")
+        st.markdown("**🔴 RIESGOS Y PENALIZACIONES (CONTRAS):**")
         for item in datos.get("contras", []):
             st.markdown(f"- {item}")
 
     st.markdown(
-        "<h4 style='color: var(--anerpro-blue); margin-top: 20px;'>🏆 Valoración Final</h4>",
+        "<h5 style='color: var(--anerpro-blue); margin-top: 18px;'>🎯 Encaje Estratégico</h5>",
         unsafe_allow_html=True,
     )
-    st.markdown(f"**PUNTUACIÓN:** {datos.get('valoracion_puntuacion', '')}")
+    st.markdown(f"**VALORACIÓN ESTRATÉGICA:** {datos.get('valoracion_puntuacion', '')}")
     st.info(datos.get("valoracion_texto", ""))
 
     st.markdown("---")
     _, col_descarga, _ = st.columns([1, 2, 1])
     with col_descarga:
-        st.success("✅ Informe PDF listo para descargar.")
+        st.success("✅ Informe de Viabilidad (PDF) listo para Dirección.")
         st.download_button(
-            "📥 Descargar Informe Anerpro (PDF)",
+            "📥 Descargar Informe de Viabilidad (PDF)",
             data=pdf_bytes,
             file_name=nombre_pdf,
             mime="application/pdf",
@@ -1540,7 +1638,7 @@ if check_password():
                             datos = extraer_json_limpio(response.text)
                             pdf_bytes = construir_pdf_informe(datos)
                             slug = sanitizar_nombre_archivo(datos.get("titulo_oferta", ""))
-                            nombre_pdf = f"Analisis_{datetime.now().strftime('%Y%m%d')}_{slug}.pdf"
+                            nombre_pdf = f"Informe_Viabilidad_{datetime.now().strftime('%Y%m%d')}_{slug}.pdf"
 
                             # Persistir en session_state para que no desaparezca al descargar
                             st.session_state["ultimo_informe"] = {
