@@ -8,7 +8,9 @@ import tempfile
 import time
 import unicodedata
 import xml.etree.ElementTree as ET
+import zipfile
 from datetime import datetime
+from urllib.parse import unquote, urljoin
 
 import feedparser
 import pandas as pd
@@ -250,6 +252,15 @@ HTTP_HEADERS = {
     "Accept": "application/atom+xml, application/xml, text/xml;q=0.9, */*;q=0.8",
     "Accept-Language": "es-ES,es;q=0.9",
 }
+
+HTTP_HEADERS_DOCS = {
+    "User-Agent": HTTP_HEADERS["User-Agent"],
+    "Accept": "application/pdf, application/zip, application/octet-stream, text/html;q=0.8, */*;q=0.5",
+    "Accept-Language": "es-ES,es;q=0.9",
+}
+
+MAX_MB_POR_ARCHIVO = 25
+MAX_MB_TOTAL = 45
 
 
 # ==============================================================================
@@ -662,6 +673,7 @@ def extraer_metadatos_xml_feed(contenido_bytes):
     - Fecha límite real de presentación de ofertas (TenderSubmissionDeadlinePeriod/EndDate).
     - Importe oficial sin IVA / valor estimado (BudgetAmount).
     - Órgano de contratación, entidad matriz, URL de perfil y código territorial NUTS.
+    - Enlaces directos a pliegos y documentos adjuntos (PCAP, PPT, Anexos).
     """
     meta_por_clave = {}
     try:
@@ -685,6 +697,8 @@ def extraer_metadatos_xml_feed(contenido_bytes):
         perfil_uri = None
         subentidad_codigo = None
         subentidad_nombre = None
+        documentos_xml = []
+        urls_docs_vistas = set()
 
         for child in elem:
             tag = child.tag
@@ -733,6 +747,48 @@ def extraer_metadatos_xml_feed(contenido_bytes):
                 subentidad_codigo = sub.text.strip().upper()
             elif not subentidad_nombre and tag.endswith("CountrySubentity") and sub.text:
                 subentidad_nombre = sub.text.strip()
+            elif tag.endswith(
+                (
+                    "LegalDocumentReference",
+                    "TechnicalDocumentReference",
+                    "AdditionalDocumentReference",
+                    "GeneralDocumentDocumentReference",
+                )
+            ):
+                doc_id = ""
+                doc_filename = ""
+                doc_uri = ""
+                doc_mime = ""
+                for d in sub.iter():
+                    dtag = d.tag
+                    if not d.text or not d.text.strip():
+                        continue
+                    txt_val = d.text.strip()
+                    if dtag.endswith("}ID") or dtag == "ID":
+                        if not doc_id:
+                            doc_id = txt_val
+                    elif dtag.endswith("FileName") and not doc_filename:
+                        doc_filename = txt_val
+                    elif dtag.endswith("URI") and not doc_uri:
+                        doc_uri = txt_val
+                    elif dtag.endswith("MimeCode") and not doc_mime:
+                        doc_mime = txt_val.lower()
+
+                if doc_uri and doc_uri.startswith(("http://", "https://")) and doc_uri not in urls_docs_vistas:
+                    # Omitir metadatos XML puros que no son pliegos legibles
+                    if "xml" in doc_mime or doc_uri.lower().endswith((".xml", ".xsd", ".xsl")):
+                        continue
+                    urls_docs_vistas.add(doc_uri)
+                    nombre_doc = doc_filename or doc_id or "Documento"
+                    tipo_doc = clasificar_tipo_documento(tag, nombre_doc)
+                    documentos_xml.append(
+                        {
+                            "tipo": tipo_doc,
+                            "nombre": nombre_doc,
+                            "url": doc_uri,
+                            "mime": doc_mime,
+                        }
+                    )
 
         importe_xml = (
             importe_sin_iva
@@ -744,6 +800,10 @@ def extraer_metadatos_xml_feed(contenido_bytes):
             )
         )
 
+        # Priorizar PCAP y PPT al principio de la lista de documentos
+        orden_tipos = {"PCAP": 0, "PPT": 1, "Anexo / Adicional": 2, "Documento": 3}
+        documentos_xml.sort(key=lambda x: orden_tipos.get(x["tipo"], 9))
+
         info = {
             "estado_codigo": estado_codigo,
             "fecha_plazo": fecha_plazo,
@@ -753,6 +813,7 @@ def extraer_metadatos_xml_feed(contenido_bytes):
             "perfil_uri": perfil_uri,
             "subentidad_codigo": subentidad_codigo,
             "subentidad_nombre": subentidad_nombre,
+            "documentos": documentos_xml,
         }
         if entry_link:
             meta_por_clave[entry_link] = info
@@ -760,6 +821,527 @@ def extraer_metadatos_xml_feed(contenido_bytes):
             meta_por_clave[entry_id] = info
 
     return meta_por_clave
+
+
+def clasificar_tipo_documento(tag_name, nombre=""):
+    """Clasifica un documento adjunto del XML o HTML en PCAP, PPT, Anexo o Documento."""
+    t = (tag_name or "").lower()
+    n = normalizar(nombre or "")
+    if "legaldocument" in t or any(k in n for k in ("pcap", "clausulas administrativas", "administrativ", "cuadro de caracteristicas")):
+        return "PCAP"
+    if "technicaldocument" in t or any(k in n for k in ("ppt", "prescripciones tecnicas", "pliego tecnico", "memoria tecnica")):
+        return "PPT"
+    if "additionaldocument" in t or any(k in n for k in ("anexo", "presupuesto", "mediciones", "planos", "memoria")):
+        return "Anexo / Adicional"
+    return "Documento"
+
+
+def descubrir_documentos_desde_enlace(url_licitacion, timeout=18):
+    """
+    Plan B automático: si una licitación (ej. antigua del historial) no tiene
+    documentos guardados del XML, intenta localizar enlaces directos a PDFs o
+    servlets de PLACE desde la página web de la licitación.
+    """
+    if not url_licitacion:
+        return []
+    encontrados = []
+    vistos = set()
+    try:
+        resp = requests.get(url_licitacion, headers=HTTP_HEADERS_DOCS, timeout=timeout, allow_redirects=True)
+        resp.raise_for_status()
+        html_txt = resp.text or ""
+    except Exception:
+        return []
+
+    patron_links = re.compile(
+        r'<a\b[^>]*href=["\']([^"\']+)["\'][^>]*>(.*?)</a>',
+        re.IGNORECASE | re.DOTALL,
+    )
+    for href, texto_inner in patron_links.findall(html_txt):
+        href_limpio = html.unescape(href.strip())
+        if not href_limpio or href_limpio.startswith(("javascript:", "#", "mailto:")):
+            continue
+        url_abs = urljoin(url_licitacion, href_limpio)
+        if url_abs in vistos:
+            continue
+
+        etiqueta = re.sub(r"<[^>]+>", " ", texto_inner or "")
+        etiqueta = re.sub(r"\s+", " ", html.unescape(etiqueta)).strip()
+        url_low = url_abs.lower()
+        etiq_norm = normalizar(etiqueta)
+
+        es_doc_directo = (
+            "getdocumentbyidservlet" in url_low
+            or "docacccmpnt" in url_low
+            or url_low.endswith((".pdf", ".zip"))
+            or (
+                any(k in etiq_norm for k in ("pcap", "ppt", "pliego", "anexo", "cuadro de caracteristicas", "memoria"))
+                and any(k in url_low for k in ("document", "descarga", "download", "archivo", "fichero", "pdf"))
+            )
+        )
+        if not es_doc_directo:
+            continue
+        if url_low.endswith((".xml", ".xsd", ".xsl")):
+            continue
+
+        vistos.add(url_abs)
+        nombre = etiqueta if (etiqueta and len(etiqueta) > 2) else unquote(url_abs.split("/")[-1].split("?")[0] or "Pliego")
+        encontrados.append(
+            {
+                "tipo": clasificar_tipo_documento("", f"{nombre} {url_abs}"),
+                "nombre": nombre[:120],
+                "url": url_abs,
+                "mime": "",
+            }
+        )
+
+    orden_tipos = {"PCAP": 0, "PPT": 1, "Anexo / Adicional": 2, "Documento": 3}
+    encontrados.sort(key=lambda x: orden_tipos.get(x["tipo"], 9))
+    return encontrados
+
+
+def _extraer_nombre_cabecera(response, fallback):
+    """Obtiene el nombre real del fichero desde Content-Disposition si el servidor lo envía."""
+    cd = response.headers.get("Content-Disposition", "")
+    m = re.search(r'filename\*?=(?:UTF-8\'\')?"?([^";\r\n]+)"?', cd, re.IGNORECASE)
+    if m:
+        return unquote(m.group(1).strip())
+    return fallback
+
+
+def descargar_documentos_licitacion(docs_seleccionados):
+    """
+    Descarga en memoria los documentos seleccionados de una licitación.
+    - Detecta PDFs reales por firma binaria (%PDF) aunque la URL no termine en .pdf.
+    - Descomprime automáticamente archivos .zip para extraer los PDFs internos.
+    - Aplica límites de tamaño para proteger la memoria y la cuota de IA.
+    Devuelve (lista_pdfs, avisos) donde lista_pdfs es [(nombre_pdf, bytes_pdf), ...].
+    """
+    pdfs_descargados = []
+    avisos = []
+    bytes_acumulados = 0
+    max_por_archivo = MAX_MB_POR_ARCHIVO * 1024 * 1024
+    max_total = MAX_MB_TOTAL * 1024 * 1024
+
+    with requests.Session() as session:
+        for idx, doc in enumerate(docs_seleccionados, start=1):
+            url = doc.get("url", "")
+            tipo = doc.get("tipo", "Documento")
+            nombre_base = doc.get("nombre") or f"{tipo}_{idx}"
+            if not url:
+                continue
+
+            if bytes_acumulados >= max_total:
+                avisos.append(
+                    f"Se omitió '{nombre_base}' porque se alcanzó el límite máximo de {MAX_MB_TOTAL} MB por análisis."
+                )
+                continue
+
+            try:
+                resp = session.get(
+                    url,
+                    headers=HTTP_HEADERS_DOCS,
+                    timeout=25,
+                    allow_redirects=True,
+                    stream=True,
+                )
+                resp.raise_for_status()
+
+                buf = io.BytesIO()
+                excedido = False
+                for chunk in resp.iter_content(chunk_size=65536):
+                    if not chunk:
+                        continue
+                    buf.write(chunk)
+                    if buf.tell() > max_por_archivo:
+                        excedido = True
+                        break
+
+                if excedido:
+                    avisos.append(
+                        f"'{nombre_base}' supera los {MAX_MB_POR_ARCHIVO} MB (posibles planos pesados) y se omitió automáticamente."
+                    )
+                    continue
+
+                contenido = buf.getvalue()
+                if not contenido:
+                    avisos.append(f"'{nombre_base}' devolvió un archivo vacío.")
+                    continue
+
+                nombre_real = _extraer_nombre_cabecera(resp, nombre_base)
+                prefijo_tipo = sanitizar_nombre_archivo(tipo, max_len=15).upper()
+
+                # Caso 1: PDF directo (firma binaria %PDF)
+                if contenido[:8].lstrip().startswith(b"%PDF"):
+                    if bytes_acumulados + len(contenido) > max_total:
+                        avisos.append(
+                            f"'{nombre_real}' se omitió para no superar el límite conjunto de {MAX_MB_TOTAL} MB."
+                        )
+                        continue
+                    slug_doc = sanitizar_nombre_archivo(re.sub(r"\.pdf$", "", nombre_real, flags=re.I), max_len=55)
+                    nombre_pdf = f"{prefijo_tipo}_{slug_doc}.pdf"
+                    pdfs_descargados.append((nombre_pdf, contenido))
+                    bytes_acumulados += len(contenido)
+
+                # Caso 2: Archivo ZIP -> extraer PDFs internos válidos
+                elif contenido[:4] == b"PK\x03\x04":
+                    extraidos_zip = 0
+                    try:
+                        with zipfile.ZipFile(io.BytesIO(contenido)) as zf:
+                            for info_zip in zf.infolist():
+                                if info_zip.is_dir():
+                                    continue
+                                zname = info_zip.filename
+                                if "__MACOSX" in zname or not zname.lower().endswith(".pdf"):
+                                    continue
+                                if info_zip.file_size > max_por_archivo:
+                                    avisos.append(
+                                        f"Dentro del ZIP '{nombre_real}', '{os.path.basename(zname)}' supera {MAX_MB_POR_ARCHIVO} MB y se omitió."
+                                    )
+                                    continue
+                                data_interna = zf.read(info_zip)
+                                if not data_interna[:8].lstrip().startswith(b"%PDF"):
+                                    continue
+                                if bytes_acumulados + len(data_interna) > max_total:
+                                    avisos.append(
+                                        f"Límite de {MAX_MB_TOTAL} MB alcanzado al extraer '{os.path.basename(zname)}' del ZIP."
+                                    )
+                                    break
+                                base_int = sanitizar_nombre_archivo(
+                                    re.sub(r"\.pdf$", "", os.path.basename(zname), flags=re.I),
+                                    max_len=55,
+                                )
+                                pdfs_descargados.append((f"{prefijo_tipo}_{base_int}.pdf", data_interna))
+                                bytes_acumulados += len(data_interna)
+                                extraidos_zip += 1
+                    except zipfile.BadZipFile:
+                        avisos.append(f"'{nombre_real}' parecía un ZIP pero no pudo abrirse.")
+                        continue
+
+                    if extraidos_zip == 0:
+                        avisos.append(f"El ZIP '{nombre_real}' no contenía pliegos en formato PDF utilizables.")
+
+                # Caso 3: El enlace devuelve HTML u otro formato no-PDF
+                else:
+                    ctype = (resp.headers.get("Content-Type") or "").split(";")[0].strip()
+                    avisos.append(
+                        f"'{nombre_base}' devolvió formato '{ctype or 'desconocido'}' en lugar de PDF "
+                        "(posible visor web del portal; puedes descargarlo manualmente desde el enlace)."
+                    )
+            except Exception as ex:
+                avisos.append(f"No se pudo descargar '{nombre_base}': {ex}")
+
+    return pdfs_descargados, avisos
+
+
+def ejecutar_analisis_ia(archivos_pdf, contexto_licitacion=""):
+    """
+    Sube una lista de PDFs [(nombre_archivo, bytes_pdf), ...] a Gemini 2.5 Flash,
+    genera el Informe de Viabilidad estructurado y compila el PDF corporativo.
+    Limpia siempre los archivos locales temporales y remotos de Google.
+    """
+    api_key = obtener_secreto("GEMINI_API_KEY")
+    if not api_key or api_key == "TU_CLAVE_API_DE_GEMINI_AQUI":
+        raise ValueError(
+            "Falta configurar una clave válida `GEMINI_API_KEY` en `.streamlit/secrets.toml`."
+        )
+
+    client = genai.Client(api_key=api_key)
+    docs_ia = []
+    aviso_estado = st.empty()
+
+    try:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            for idx, (nombre_archivo, contenido_bytes) in enumerate(archivos_pdf, start=1):
+                base_limpia = sanitizar_nombre_archivo(
+                    re.sub(r"\.pdf$", "", str(nombre_archivo or f"pliego_{idx}"), flags=re.I),
+                    max_len=65,
+                )
+                ruta_pdf = os.path.join(tmp_dir, f"{idx:02d}_{base_limpia}.pdf")
+                with open(ruta_pdf, "wb") as f_out:
+                    f_out.write(contenido_bytes)
+                docs_ia.append(client.files.upload(file=ruta_pdf))
+
+            prompt_completo = PROMPT_MAESTRO
+            if contexto_licitacion:
+                prompt_completo = (
+                    f"{PROMPT_MAESTRO}\n\n"
+                    f"METADATOS DE REFERENCIA DEL EXPEDIENTE EN PLATAFORMA:\n{contexto_licitacion}\n"
+                    f"DOCUMENTOS ADJUNTOS ENVIADOS: {', '.join(n for n, _ in archivos_pdf)}"
+                )
+
+            max_reintentos = 5
+            response = None
+            tiempo_espera = 2
+
+            for intento in range(max_reintentos):
+                try:
+                    response = client.models.generate_content(
+                        model="gemini-2.5-flash",
+                        contents=[prompt_completo] + docs_ia,
+                        config=types.GenerateContentConfig(
+                            response_mime_type="application/json",
+                            temperature=0.2,
+                        ),
+                    )
+                    aviso_estado.empty()
+                    break
+                except Exception as api_e:
+                    error_str = str(api_e)
+                    if any(c in error_str for c in ("503", "UNAVAILABLE", "429")):
+                        if intento < max_reintentos - 1:
+                            aviso_estado.warning(
+                                f"⏳ Servidores de Google saturados. "
+                                f"Reintentando en {tiempo_espera}s... "
+                                f"(Intento {intento + 1}/{max_reintentos})"
+                            )
+                            time.sleep(tiempo_espera)
+                            tiempo_espera *= 2
+                            continue
+                    raise api_e
+
+            datos = extraer_json_limpio(response.text)
+            pdf_bytes = construir_pdf_informe(datos)
+            slug = sanitizar_nombre_archivo(datos.get("titulo_oferta", ""))
+            nombre_pdf = f"Informe_Viabilidad_{datetime.now().strftime('%Y%m%d')}_{slug}.pdf"
+
+            return {
+                "datos": datos,
+                "pdf_bytes": pdf_bytes,
+                "nombre_pdf": nombre_pdf,
+                "documentos_usados": [n for n, _ in archivos_pdf],
+            }
+    finally:
+        aviso_estado.empty()
+        for doc in docs_ia:
+            try:
+                client.files.delete(name=doc.name)
+            except Exception:
+                pass
+
+
+def preparar_dataframe_vista(lista_ofertas):
+    """
+    Construye un DataFrame limpio para st.dataframe y exportación a Excel,
+    resumiendo los documentos adjuntos en la columna 'Pliegos' y ocultando la lista bruta.
+    """
+    filas_limpias = []
+    for o in lista_ofertas:
+        docs = o.get("Documentos", [])
+        n_docs = len(docs) if isinstance(docs, list) else 0
+        etiqueta_docs = f"{n_docs} adj." if n_docs > 0 else "En enlace"
+        filas_limpias.append(
+            {
+                "Origen": o.get("Origen") or "Estado (PLACE)",
+                "Publicado": o.get("Publicado", ""),
+                "Organismo": o.get("Organismo", ""),
+                "Título": o.get("Título", ""),
+                "Importe": o.get("Importe", ""),
+                "Fin Plazo": o.get("Fin Plazo", ""),
+                "Pliegos": etiqueta_docs,
+                "Palabras Detectadas": o.get("Palabras Detectadas", ""),
+                "Enlace Oficial": o.get("Enlace Oficial", ""),
+            }
+        )
+    return pd.DataFrame(filas_limpias)
+
+
+def renderizar_panel_analisis_rapido(ofertas_lista, key_prefix):
+    """
+    Panel integrado debajo de las tablas de Búsqueda y Archivo que permite:
+    1. Elegir una licitación interesante.
+    2. Ver y marcar los pliegos detectados automáticamente (PCAP, PPT, Anexos).
+    3. Añadir PDFs extra opcionales (modo híbrido / Plan B).
+    4. Descargar los pliegos y generar el Informe de Viabilidad en un solo clic.
+    """
+    if not ofertas_lista:
+        return
+
+    st.markdown("---")
+    st.markdown(
+        "<h4 style='color: var(--anerpro-blue); margin-bottom: 6px;'>"
+        "⚡ Análisis Rápido con IA (Descarga Automática de Pliegos)</h4>",
+        unsafe_allow_html=True,
+    )
+    st.caption(
+        "Selecciona una licitación de la tabla superior para descargar sus pliegos automáticamente "
+        "y generar el Informe de Viabilidad sin salir de esta pantalla."
+    )
+
+    opciones_idx = list(range(len(ofertas_lista)))
+
+    def _formatear_opcion(i):
+        o = ofertas_lista[i]
+        docs = o.get("Documentos", [])
+        n_docs = len(docs) if isinstance(docs, list) else 0
+        badge = f"[{n_docs} pliegos]" if n_docs > 0 else "[sin pliegos en XML]"
+        titulo = (o.get("Título") or "Sin título").strip()
+        titulo_corto = titulo if len(titulo) <= 95 else titulo[:92] + "..."
+        return f"{badge} {o.get('Importe', 'Ver en PDF')} | {titulo_corto}"
+
+    idx_sel = st.selectbox(
+        "Licitación a analizar:",
+        options=opciones_idx,
+        format_func=_formatear_opcion,
+        key=f"{key_prefix}_sel_licitacion",
+    )
+    oferta = ofertas_lista[idx_sel]
+    enlace = oferta.get("Enlace Oficial", "")
+
+    # Resumen rápido de la licitación seleccionada
+    c_info, c_link = st.columns([4, 1.2])
+    with c_info:
+        st.markdown(
+            f"**Organismo:** {oferta.get('Organismo', 'No detectado')}  \n"
+            f"**Origen:** {oferta.get('Origen', 'Estado (PLACE)')} · "
+            f"**Importe:** {oferta.get('Importe', 'Ver en PDF')} · "
+            f"**Fin Plazo:** {oferta.get('Fin Plazo', 'No indicada')}"
+        )
+    with c_link:
+        if enlace:
+            st.link_button("🔗 Abrir ficha oficial", enlace, width="stretch")
+
+    # Documentos detectados (desde el XML o descubiertos bajo demanda en la web)
+    cache_docs = st.session_state.setdefault("docs_descubiertos_cache", {})
+    docs_disponibles = oferta.get("Documentos") or cache_docs.get(enlace) or []
+
+    if not docs_disponibles and enlace:
+        col_desc, _ = st.columns([2.2, 3.8])
+        with col_desc:
+            if st.button(
+                "🔎 Buscar pliegos en la página oficial",
+                key=f"{key_prefix}_btn_descubrir_{idx_sel}",
+                width="stretch",
+            ):
+                with st.spinner("Inspeccionando la ficha oficial en busca de enlaces a pliegos..."):
+                    docs_web = descubrir_documentos_desde_enlace(enlace)
+                    cache_docs[enlace] = docs_web
+                    if docs_web:
+                        oferta["Documentos"] = docs_web
+                        # Actualizar también en historial si existe
+                        hist_actual = cargar_historial()
+                        actualizado = False
+                        for item in hist_actual:
+                            if item.get("Enlace Oficial") == enlace:
+                                item["Documentos"] = docs_web
+                                actualizado = True
+                        if actualizado:
+                            guardar_historial(hist_actual)
+                        st.success(f"✅ Se detectaron {len(docs_web)} documentos en la ficha oficial.")
+                        st.rerun()
+                    else:
+                        st.warning(
+                            "No se detectaron enlaces directos descargables en esa ficha "
+                            "(algunos portales autonómicos requieren descarga manual). "
+                            "Puedes abrir la ficha oficial arriba y adjuntar los PDFs abajo."
+                        )
+
+    docs_marcados = []
+    if docs_disponibles:
+        st.markdown("**📄 Documentos detectados para descarga automática:**")
+        for j, d in enumerate(docs_disponibles):
+            tipo = d.get("tipo", "Documento")
+            nombre = d.get("nombre", f"Documento {j + 1}")
+            # Marcar por defecto PCAP, PPT y los primeros anexos (evitando marcar planos masivos por defecto)
+            es_plano = "plano" in normalizar(nombre)
+            marcado_def = (tipo in ("PCAP", "PPT")) or (not es_plano and j < 4)
+            chk = st.checkbox(
+                f"[{tipo}] {nombre}",
+                value=marcado_def,
+                key=f"{key_prefix}_doc_{idx_sel}_{j}_{hash(d.get('url', '')) % 100000}",
+            )
+            if chk:
+                docs_marcados.append(d)
+    else:
+        st.info(
+            "Esta licitación no incluye enlaces directos a pliegos en el XML. "
+            "Puedes pulsar **'Buscar pliegos en la página oficial'** o subir los PDFs en el desplegable inferior."
+        )
+
+    # Modo híbrido / Plan B: permitir adjuntar PDFs locales adicionales
+    with st.expander("📎 Añadir PDFs manuales adicionales (opcional / Plan B)", expanded=not bool(docs_disponibles)):
+        pdfs_extra = st.file_uploader(
+            "Adjunta PDFs extra si deseas combinarlos con los pliegos automáticos:",
+            type="pdf",
+            accept_multiple_files=True,
+            key=f"{key_prefix}_extra_pdfs_{idx_sel}",
+        )
+
+    col_go, _ = st.columns([2.2, 3.8])
+    with col_go:
+        btn_auto_analizar = st.button(
+            "⚡ Descargar Pliegos y Generar Informe",
+            type="primary",
+            key=f"{key_prefix}_btn_analizar_{idx_sel}",
+            width="stretch",
+        )
+
+    if btn_auto_analizar:
+        if not docs_marcados and not pdfs_extra:
+            st.warning("⚠️ Marca al menos un documento automático o adjunta algún PDF manual para generar el informe.")
+        else:
+            archivos_para_ia = []
+            avisos_descarga = []
+
+            if docs_marcados:
+                with st.spinner(f"📥 Descargando {len(docs_marcados)} documento(s) oficial(es)..."):
+                    pdfs_auto, avisos_descarga = descargar_documentos_licitacion(docs_marcados)
+                    archivos_para_ia.extend(pdfs_auto)
+
+            if pdfs_extra:
+                for f_extra in pdfs_extra:
+                    archivos_para_ia.append((f_extra.name, f_extra.getvalue()))
+
+            for av in avisos_descarga:
+                st.warning(f"⚠️ {av}")
+
+            if not archivos_para_ia:
+                st.error(
+                    "❌ Ninguno de los enlaces seleccionados devolvió un PDF válido para analizar. "
+                    "Abre la ficha oficial, descarga los pliegos y súbelos en el desplegable de arriba."
+                )
+            else:
+                st.info(
+                    f"📑 Enviando {len(archivos_para_ia)} PDF(s) a Gemini 2.5 Flash: "
+                    + ", ".join(n for n, _ in archivos_para_ia)
+                )
+                contexto_exp = (
+                    f"- Título en plataforma: {oferta.get('Título', '')}\n"
+                    f"- Organismo: {oferta.get('Organismo', '')}\n"
+                    f"- Origen: {oferta.get('Origen', '')}\n"
+                    f"- Importe publicado: {oferta.get('Importe', '')}\n"
+                    f"- Fin de plazo publicado: {oferta.get('Fin Plazo', '')}\n"
+                    f"- Enlace oficial: {enlace}"
+                )
+                with st.spinner("🧠 Analizando pliegos y redactando Informe de Viabilidad con Gemini 2.5 Flash..."):
+                    try:
+                        resultado = ejecutar_analisis_ia(archivos_para_ia, contexto_licitacion=contexto_exp)
+                        st.session_state["ultimo_informe"] = resultado
+                        st.session_state[f"ultimo_informe_{key_prefix}"] = resultado
+                    except Exception as e:
+                        error_str = str(e)
+                        if "503" in error_str or "UNAVAILABLE" in error_str:
+                            st.error(
+                                "❌ **Google Gemini Caído**: Los servidores están sufriendo una "
+                                "caída temporal. Inténtalo de nuevo en unos minutos."
+                            )
+                        elif "429" in error_str or "RESOURCE_EXHAUSTED" in error_str:
+                            st.error(
+                                "❌ **Límite alcanzado**: Has agotado tu cuota de Gemini. "
+                                "Revisa Google AI Studio."
+                            )
+                        else:
+                            st.error(f"❌ Error interno al generar el informe: {e}")
+
+    if f"ultimo_informe_{key_prefix}" in st.session_state:
+        info = st.session_state[f"ultimo_informe_{key_prefix}"]
+        renderizar_informe_pantalla(
+            info["datos"],
+            info["pdf_bytes"],
+            info["nombre_pdf"],
+            key_suffix=key_prefix,
+            documentos_usados=info.get("documentos_usados"),
+        )
 
 
 def detectar_origen_agregada(link_oficial, meta_xml, organismo="", resumen=""):
@@ -1040,9 +1622,7 @@ def construir_pdf_informe(datos):
     if pisa_status.err:
         raise RuntimeError("No se pudo compilar el PDF corporativo con xhtml2pdf.")
     return pdf_buf.getvalue()
-
-
-def renderizar_informe_pantalla(datos, pdf_bytes, nombre_pdf):
+def renderizar_informe_pantalla(datos, pdf_bytes, nombre_pdf, key_suffix="main", documentos_usados=None):
     """Dibuja el informe de viabilidad en Streamlit y muestra el botón de descarga persistente."""
     st.markdown("---")
     st.markdown(
@@ -1050,6 +1630,8 @@ def renderizar_informe_pantalla(datos, pdf_bytes, nombre_pdf):
         f"INFORME DE VIABILIDAD - {html.escape(datos.get('titulo_oferta', 'Licitación'))}</h2>",
         unsafe_allow_html=True,
     )
+    if documentos_usados:
+        st.caption(f"📎 Documentos analizados: {', '.join(documentos_usados)}")
 
     # 1. Datos Iniciales
     st.markdown(
@@ -1111,6 +1693,7 @@ def renderizar_informe_pantalla(datos, pdf_bytes, nombre_pdf):
             data=pdf_bytes,
             file_name=nombre_pdf,
             mime="application/pdf",
+            key=f"download_pdf_informe_{key_suffix}",
             width="stretch",
         )
 
@@ -1148,6 +1731,7 @@ if check_password():
         "Publicado": st.column_config.TextColumn("Publicado", width="small"),
         "Fin Plazo": st.column_config.TextColumn("Fin Plazo", width="small"),
         "Importe": st.column_config.TextColumn("Importe", width="medium"),
+        "Pliegos": st.column_config.TextColumn("Pliegos", width="small"),
         "Organismo": st.column_config.TextColumn("Organismo", width="large"),
     }
 
@@ -1402,6 +1986,7 @@ if check_password():
                                             "Fin Plazo": f_cierre,
                                             "Palabras Detectadas": ", ".join(coin),
                                             "Enlace Oficial": link_oficial,
+                                            "Documentos": meta_xml.get("documentos", []),
                                         }
                                     )
                                 except Exception:
@@ -1435,36 +2020,80 @@ if check_password():
                     vistos = {o.get("Enlace Oficial") for o in hist}
                     nuevas = [o for o in encontradas if o["Enlace Oficial"] not in vistos]
 
-                    # Resumen con métricas
-                    m1, m2, m3, m4, m5 = st.columns(5)
-                    m1.metric("Páginas escaneadas", f"{paginas_leidas} ({total_revisadas} ítems)")
-                    m2.metric("Nuevas en plazo", len(nuevas))
-                    m3.metric("Adjudicadas / Cerradas", descartadas_estado)
-                    m4.metric("Descartadas por importe", descartadas_precio)
-                    m5.metric("Descartadas por plazo", descartadas_fecha)
-                    st.write("")
-
                     if nuevas:
                         hist.extend(nuevas)
                         guardar_historial(hist)
-                        st.success(
-                            f"¡Detectadas {len(nuevas)} nuevas licitaciones y guardadas en el Archivo!"
-                        )
-                        st.dataframe(
-                            pd.DataFrame(nuevas),
-                            column_config=config_tabla,
-                            hide_index=True,
-                            width="stretch",
-                        )
-                    elif encontradas:
-                        st.info(
-                            f"Se detectaron {len(encontradas)} ofertas que cumplen tus criterios, "
-                            "pero todas estaban ya guardadas en 'Archivo e Informes'."
-                        )
                     else:
-                        st.info(
-                            "No se ha encontrado ninguna licitación vigente con tus filtros actuales."
-                        )
+                        # Actualizar enlaces de documentos en expedientes ya guardados si antes no tenían
+                        docs_por_enlace = {
+                            o["Enlace Oficial"]: o.get("Documentos", [])
+                            for o in encontradas
+                            if o.get("Documentos")
+                        }
+                        actualizado_hist = False
+                        for item in hist:
+                            url_item = item.get("Enlace Oficial")
+                            if url_item in docs_por_enlace and not item.get("Documentos"):
+                                item["Documentos"] = docs_por_enlace[url_item]
+                                actualizado_hist = True
+                        if actualizado_hist:
+                            guardar_historial(hist)
+
+                    # Guardar resultado en sesión para poder interactuar y analizar sin perder la tabla
+                    st.session_state["ultima_busqueda"] = {
+                        "paginas_leidas": paginas_leidas,
+                        "total_revisadas": total_revisadas,
+                        "descartadas_estado": descartadas_estado,
+                        "descartadas_precio": descartadas_precio,
+                        "descartadas_fecha": descartadas_fecha,
+                        "nuevas": nuevas,
+                        "encontradas": encontradas,
+                    }
+
+        # Renderizar resultados de la última búsqueda (persiste al seleccionar una licitación)
+        if "ultima_busqueda" in st.session_state:
+            res_busq = st.session_state["ultima_busqueda"]
+            m1, m2, m3, m4, m5 = st.columns(5)
+            m1.metric(
+                "Páginas escaneadas",
+                f"{res_busq['paginas_leidas']} ({res_busq['total_revisadas']} ítems)",
+            )
+            m2.metric("Nuevas en plazo", len(res_busq["nuevas"]))
+            m3.metric("Adjudicadas / Cerradas", res_busq["descartadas_estado"])
+            m4.metric("Descartadas por importe", res_busq["descartadas_precio"])
+            m5.metric("Descartadas por plazo", res_busq["descartadas_fecha"])
+            st.write("")
+
+            nuevas_res = res_busq["nuevas"]
+            encontradas_res = res_busq["encontradas"]
+
+            if nuevas_res:
+                st.success(
+                    f"¡Detectadas {len(nuevas_res)} nuevas licitaciones y guardadas en el Archivo!"
+                )
+                st.dataframe(
+                    preparar_dataframe_vista(nuevas_res),
+                    column_config=config_tabla,
+                    hide_index=True,
+                    width="stretch",
+                )
+                renderizar_panel_analisis_rapido(nuevas_res, key_prefix="busq")
+            elif encontradas_res:
+                st.info(
+                    f"Se detectaron {len(encontradas_res)} ofertas que cumplen tus criterios "
+                    "(ya estaban guardadas en 'Archivo e Informes'). Puedes analizar cualquiera abajo:"
+                )
+                st.dataframe(
+                    preparar_dataframe_vista(encontradas_res),
+                    column_config=config_tabla,
+                    hide_index=True,
+                    width="stretch",
+                )
+                renderizar_panel_analisis_rapido(encontradas_res, key_prefix="busq")
+            else:
+                st.info(
+                    "No se ha encontrado ninguna licitación vigente con tus filtros actuales."
+                )
 
     # ==========================================================================
     # --- VISTA 2: ARCHIVO ---
@@ -1474,24 +2103,21 @@ if check_password():
         hist = cargar_historial()
 
         if hist:
-            df_total = pd.DataFrame(list(reversed(hist)))
-            if "Origen" not in df_total.columns:
-                df_total.insert(0, "Origen", "Estado (PLACE)")
-            else:
-                df_total["Origen"] = df_total["Origen"].fillna("Estado (PLACE)")
+            lista_ordenada = list(reversed(hist))
+            for item in lista_ordenada:
+                if not item.get("Origen"):
+                    item["Origen"] = "Estado (PLACE)"
 
-            total_hist = len(df_total)
-            vigentes_hist = (
-                int(df_total["Fin Plazo"].apply(fecha_esta_vigente).sum())
-                if "Fin Plazo" in df_total.columns
-                else total_hist
+            total_hist = len(lista_ordenada)
+            vigentes_hist = sum(
+                1 for o in lista_ordenada if fecha_esta_vigente(o.get("Fin Plazo", ""))
             )
 
             col_f1, col_f2, col_f3 = st.columns([2.2, 1.4, 1.2])
             with col_f1:
                 busq = st.text_input("🔍 Filtrar por Organismo, Título o Palabras clave:")
             with col_f2:
-                origenes_disp = sorted(df_total["Origen"].dropna().unique().tolist())
+                origenes_disp = sorted({o["Origen"] for o in lista_ordenada})
                 origen_sel = st.multiselect(
                     "Filtrar por Origen:",
                     options=origenes_disp,
@@ -1502,23 +2128,28 @@ if check_password():
                 st.write("")
                 solo_vigentes = st.checkbox("Solo en plazo", value=False)
 
-            df = df_total.copy()
-            if origen_sel:
-                df = df[df["Origen"].isin(origen_sel)]
-            else:
-                df = df.iloc[0:0]
+            ofertas_filtradas = [
+                o for o in lista_ordenada if o["Origen"] in origen_sel
+            ] if origen_sel else []
 
             if busq:
                 busq_norm = normalizar(busq)
-                df = df[
-                    df.apply(
-                        lambda r: busq_norm in normalizar(" ".join(r.astype(str))),
-                        axis=1,
+                ofertas_filtradas = [
+                    o
+                    for o in ofertas_filtradas
+                    if busq_norm
+                    in normalizar(
+                        f"{o.get('Origen', '')} {o.get('Organismo', '')} "
+                        f"{o.get('Título', '')} {o.get('Palabras Detectadas', '')}"
                     )
                 ]
 
-            if solo_vigentes and "Fin Plazo" in df.columns:
-                df = df[df["Fin Plazo"].apply(fecha_esta_vigente)]
+            if solo_vigentes:
+                ofertas_filtradas = [
+                    o for o in ofertas_filtradas if fecha_esta_vigente(o.get("Fin Plazo", ""))
+                ]
+
+            df = preparar_dataframe_vista(ofertas_filtradas)
 
             a1, a2, a3 = st.columns(3)
             a1.metric("Total en archivo", total_hist)
@@ -1550,10 +2181,14 @@ if check_password():
                         if os.path.exists(ARCHIVO_HISTORIAL):
                             os.remove(ARCHIVO_HISTORIAL)
                         st.session_state["confirmar_reset_historial"] = False
+                        st.session_state.pop("ultimo_informe_arch", None)
                         st.rerun()
                     if st.button("Cancelar", width="stretch"):
                         st.session_state["confirmar_reset_historial"] = False
                         st.rerun()
+
+            # Panel de descarga automática y generación directa de informe desde el Archivo
+            renderizar_panel_analisis_rapido(ofertas_filtradas, key_prefix="arch")
         else:
             st.info("El historial está vacío.")
 
@@ -1562,7 +2197,10 @@ if check_password():
     # ==========================================================================
     elif "Generación" in opcion:
         mostrar_cabecera("Generación de Informes", "documento")
-        st.write("Carga los pliegos PDF (PCAP, PPT, Cuadro de Características) para generar el informe corporativo.")
+        st.write(
+            "Carga manualmente los pliegos PDF (PCAP, PPT, Cuadro de Características) "
+            "o revisa el último informe generado automáticamente desde el Buscador o el Archivo."
+        )
 
         if "uploader_key" not in st.session_state:
             st.session_state["uploader_key"] = 1
@@ -1587,97 +2225,32 @@ if check_password():
             if not archivos:
                 st.warning("⚠️ Sube al menos un pliego en formato PDF antes de generar el análisis.")
             else:
-                api_key = obtener_secreto("GEMINI_API_KEY")
-                if not api_key or api_key == "TU_CLAVE_API_DE_GEMINI_AQUI":
-                    st.error(
-                        "⚠️ Falta configurar una clave válida `GEMINI_API_KEY` en `.streamlit/secrets.toml`."
-                    )
-                else:
-                    with st.spinner("🧠 Analizando documentos con Gemini 2.5 Flash..."):
-                        client = None
-                        docs_ia, rutas = [], []
-                        try:
-                            client = genai.Client(api_key=api_key)
-                            for f in archivos:
-                                with tempfile.NamedTemporaryFile(delete=False, suffix=".pdf") as tmp:
-                                    tmp.write(f.getvalue())
-                                    rutas.append(tmp.name)
-                                    docs_ia.append(client.files.upload(file=tmp.name))
-
-                            max_reintentos = 5
-                            response = None
-                            tiempo_espera = 2
-                            aviso_estado = st.empty()
-
-                            for intento in range(max_reintentos):
-                                try:
-                                    response = client.models.generate_content(
-                                        model="gemini-2.5-flash",
-                                        contents=[PROMPT_MAESTRO] + docs_ia,
-                                        config=types.GenerateContentConfig(
-                                            response_mime_type="application/json",
-                                            temperature=0.2,
-                                        ),
-                                    )
-                                    aviso_estado.empty()
-                                    break
-                                except Exception as api_e:
-                                    error_str = str(api_e)
-                                    if any(c in error_str for c in ("503", "UNAVAILABLE", "429")):
-                                        if intento < max_reintentos - 1:
-                                            aviso_estado.warning(
-                                                f"⏳ Servidores de Google saturados. "
-                                                f"Reintentando en {tiempo_espera}s... "
-                                                f"(Intento {intento + 1}/{max_reintentos})"
-                                            )
-                                            time.sleep(tiempo_espera)
-                                            tiempo_espera *= 2
-                                            continue
-                                    raise api_e
-
-                            datos = extraer_json_limpio(response.text)
-                            pdf_bytes = construir_pdf_informe(datos)
-                            slug = sanitizar_nombre_archivo(datos.get("titulo_oferta", ""))
-                            nombre_pdf = f"Informe_Viabilidad_{datetime.now().strftime('%Y%m%d')}_{slug}.pdf"
-
-                            # Persistir en session_state para que no desaparezca al descargar
-                            st.session_state["ultimo_informe"] = {
-                                "datos": datos,
-                                "pdf_bytes": pdf_bytes,
-                                "nombre_pdf": nombre_pdf,
-                            }
-
-                        except Exception as e:
-                            error_str = str(e)
-                            if "503" in error_str or "UNAVAILABLE" in error_str:
-                                st.error(
-                                    "❌ **Google Gemini Caído**: Los servidores están sufriendo una "
-                                    "caída temporal. Inténtalo de nuevo en unos minutos."
-                                )
-                            elif "429" in error_str or "RESOURCE_EXHAUSTED" in error_str:
-                                st.error(
-                                    "❌ **Límite alcanzado**: Has agotado tu cuota de Gemini. "
-                                    "Revisa Google AI Studio."
-                                )
-                            else:
-                                st.error(f"❌ Error interno al analizar el documento: {e}")
-
-                        finally:
-                            # Limpieza garantizada de ficheros locales y remotos en Google
-                            for r in rutas:
-                                try:
-                                    if os.path.exists(r):
-                                        os.remove(r)
-                                except Exception:
-                                    pass
-                            if client:
-                                for doc in docs_ia:
-                                    try:
-                                        client.files.delete(name=doc.name)
-                                    except Exception:
-                                        pass
+                with st.spinner("🧠 Analizando documentos con Gemini 2.5 Flash..."):
+                    try:
+                        lista_manual = [(f.name, f.getvalue()) for f in archivos]
+                        st.session_state["ultimo_informe"] = ejecutar_analisis_ia(lista_manual)
+                    except Exception as e:
+                        error_str = str(e)
+                        if "503" in error_str or "UNAVAILABLE" in error_str:
+                            st.error(
+                                "❌ **Google Gemini Caído**: Los servidores están sufriendo una "
+                                "caída temporal. Inténtalo de nuevo en unos minutos."
+                            )
+                        elif "429" in error_str or "RESOURCE_EXHAUSTED" in error_str:
+                            st.error(
+                                "❌ **Límite alcanzado**: Has agotado tu cuota de Gemini. "
+                                "Revisa Google AI Studio."
+                            )
+                        else:
+                            st.error(f"❌ Error interno al analizar el documento: {e}")
 
         # Mostrar el último informe generado aunque Streamlit recargue al descargar el PDF
         if "ultimo_informe" in st.session_state:
             info = st.session_state["ultimo_informe"]
-            renderizar_informe_pantalla(info["datos"], info["pdf_bytes"], info["nombre_pdf"])
+            renderizar_informe_pantalla(
+                info["datos"],
+                info["pdf_bytes"],
+                info["nombre_pdf"],
+                key_suffix="manual",
+                documentos_usados=info.get("documentos_usados"),
+            )
