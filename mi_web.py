@@ -159,8 +159,26 @@ ARCHIVO_CONFIG = "config_busqueda.json"
 
 FUENTE_ESTADO = "🏛️ Estado (PLACE)"
 FUENTE_ANDALUCIA = "🟢 Junta de Andalucía"
-FUENTE_OTRAS_CCAA = "🗺️ Resto de CC.AA. Agregadas"
-FUENTES_OPCIONES = [FUENTE_ESTADO, FUENTE_ANDALUCIA, FUENTE_OTRAS_CCAA]
+FUENTE_MADRID = "🔵 Comunidad de Madrid"
+FUENTE_CATALUNA = "🟡 Cataluña"
+FUENTE_PAIS_VASCO = "🔴 País Vasco"
+FUENTE_GALICIA = "⚪ Galicia"
+FUENTE_NAVARRA = "🟠 Navarra"
+FUENTE_LA_RIOJA = "🟣 La Rioja"
+FUENTE_OTRAS_AGREGADAS = "🗺️ Otras agregadas"
+
+MAPA_ORIGEN_AGREGADAS = {
+    FUENTE_ANDALUCIA: "Junta de Andalucía",
+    FUENTE_MADRID: "Comunidad de Madrid",
+    FUENTE_CATALUNA: "Cataluña",
+    FUENTE_PAIS_VASCO: "País Vasco",
+    FUENTE_GALICIA: "Galicia",
+    FUENTE_NAVARRA: "Navarra",
+    FUENTE_LA_RIOJA: "La Rioja",
+    FUENTE_OTRAS_AGREGADAS: "CC.AA. Agregada",
+}
+
+FUENTES_OPCIONES = [FUENTE_ESTADO] + list(MAPA_ORIGEN_AGREGADAS.keys())
 FUENTES_DEFAULT = [FUENTE_ESTADO, FUENTE_ANDALUCIA]
 KEYWORDS_DEFAULT = [
     "Confederación", "Hidrográfica", "Canales", "energia", "nuclear", "hidrogeno",
@@ -320,8 +338,18 @@ def cargar_configuracion():
                 defaults.update(data)
         except Exception:
             pass
-    # Asegurar que solo queden opciones válidas en la configuración cargada
-    fuentes_validas = [f for f in defaults.get("fuentes", FUENTES_DEFAULT) if f in FUENTES_OPCIONES]
+    # Migrar la antigua opción global si existía en config_busqueda.json
+    fuentes_raw = defaults.get("fuentes", FUENTES_DEFAULT)
+    fuentes_expandidas = []
+    for f in fuentes_raw:
+        if f == "🗺️ Resto de CC.AA. Agregadas":
+            fuentes_expandidas.extend(
+                [opt for opt in MAPA_ORIGEN_AGREGADAS if opt != FUENTE_ANDALUCIA]
+            )
+        elif f in FUENTES_OPCIONES:
+            fuentes_expandidas.append(f)
+    # Eliminar duplicados preservando el orden
+    fuentes_validas = list(dict.fromkeys(fuentes_expandidas))
     defaults["fuentes"] = fuentes_validas or FUENTES_DEFAULT
     return defaults
 
@@ -732,17 +760,46 @@ def detectar_origen_agregada(link_oficial, meta_xml, organismo="", resumen=""):
         return "Junta de Andalucía"
 
     # 2. Resto de plataformas autonómicas agregadas en PLACE
-    if "contractaciopublica" in uris or "gencat.cat" in uris or nuts.startswith("ES51") or "catalunya" in texto_entidad or "generalitat" in texto_entidad:
+    if (
+        "contractaciopublica" in uris
+        or "gencat.cat" in uris
+        or nuts.startswith("ES51")
+        or any(k in texto_entidad for k in ("catalunya", "cataluna", "generalitat"))
+    ):
         return "Cataluña"
-    if "comunidad.madrid" in uris or "madrid.org" in uris or nuts.startswith("ES30") or "comunidad de madrid" in texto_entidad:
+    if (
+        "comunidad.madrid" in uris
+        or "madrid.org" in uris
+        or nuts.startswith("ES30")
+        or "comunidad de madrid" in texto_entidad
+    ):
         return "Comunidad de Madrid"
-    if "euskadi.eus" in uris or nuts.startswith("ES21") or "euskadi" in texto_entidad or "pais vasco" in texto_entidad:
+    if (
+        "euskadi.eus" in uris
+        or "euskadi.net" in uris
+        or nuts.startswith("ES21")
+        or any(k in texto_entidad for k in ("euskadi", "pais vasco", "eusko jaurlaritza"))
+    ):
         return "País Vasco"
-    if "contratosdegalicia" in uris or "xunta.gal" in uris or nuts.startswith("ES11") or "xunta de galicia" in texto_entidad or "galicia" in texto_entidad:
+    if (
+        "contratosdegalicia" in uris
+        or "xunta.gal" in uris
+        or "xunta.es" in uris
+        or nuts.startswith("ES11")
+        or any(k in texto_entidad for k in ("xunta de galicia", "galicia"))
+    ):
         return "Galicia"
-    if "navarra.es" in uris or nuts.startswith("ES22") or "navarra" in texto_entidad:
+    if (
+        "navarra.es" in uris
+        or nuts.startswith("ES22")
+        or "navarra" in texto_entidad
+    ):
         return "Navarra"
-    if "larioja.org" in uris or nuts.startswith("ES23") or "la rioja" in texto_entidad:
+    if (
+        "larioja.org" in uris
+        or nuts.startswith("ES23")
+        or "la rioja" in texto_entidad
+    ):
         return "La Rioja"
 
     return "CC.AA. Agregada"
@@ -1047,7 +1104,13 @@ if check_password():
                 "Plataformas",
                 options=FUENTES_OPCIONES,
                 default=default_fuentes,
+                placeholder="Selecciona una o varias plataformas o comunidades...",
                 label_visibility="collapsed",
+            )
+            st.caption(
+                "ℹ️ El resto de CC.AA. (C. Valenciana, Castilla y León, Aragón, Canarias, "
+                "Baleares, Murcia, Asturias, Cantabria, Extremadura y Castilla-La Mancha) "
+                "publican directamente dentro de 🏛️ Estado (PLACE)."
             )
 
         # 3. Importe mínimo, Fecha Fin de Plazo y Profundidad de Escaneo
@@ -1119,18 +1182,22 @@ if check_password():
                 enlaces_escaneados = set()
 
                 incluir_estado = FUENTE_ESTADO in fuentes_seleccionadas
-                incluir_andalucia = FUENTE_ANDALUCIA in fuentes_seleccionadas
-                incluir_otras_ccaa = FUENTE_OTRAS_CCAA in fuentes_seleccionadas
+                origenes_agregados_activos = {
+                    MAPA_ORIGEN_AGREGADAS[f]
+                    for f in fuentes_seleccionadas
+                    if f in MAPA_ORIGEN_AGREGADAS
+                }
 
                 canales_a_escanear = []
                 if incluir_estado:
                     canales_a_escanear.append(("Estado (PLACE)", URL_FEED_BASE, "estado"))
-                if incluir_andalucia or incluir_otras_ccaa:
-                    etiqueta_agreg = (
-                        "Junta de Andalucía"
-                        if (incluir_andalucia and not incluir_otras_ccaa)
-                        else "Plataformas Autonómicas Agregadas"
-                    )
+                if origenes_agregados_activos:
+                    if len(origenes_agregados_activos) == 1:
+                        etiqueta_agreg = next(iter(origenes_agregados_activos))
+                    else:
+                        etiqueta_agreg = (
+                            f"CC.AA. Agregadas ({len(origenes_agregados_activos)} seleccionadas)"
+                        )
                     canales_a_escanear.append((etiqueta_agreg, URL_FEED_AGREGADAS, "agregadas"))
 
                 paginas_leidas = 0
@@ -1194,9 +1261,7 @@ if check_password():
                                         origen = detectar_origen_agregada(
                                             link_oficial, meta_xml, organismo, res
                                         )
-                                        if origen == "Junta de Andalucía" and not incluir_andalucia:
-                                            continue
-                                        if origen != "Junta de Andalucía" and not incluir_otras_ccaa:
+                                        if origen not in origenes_agregados_activos:
                                             continue
 
                                     txt = normalizar(f"{titulo} {res} {organismo}")
